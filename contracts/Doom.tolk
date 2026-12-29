@@ -15,10 +15,10 @@ import "render-asm"
 
 contract Doom {
     author: "ton-doom"
-    version: "0.2.0"
+    version: "0.3.0"
     description: "Doom E1M1 rendered on-chain; frames are external-out messages"
     storage: Storage
-    incomingExternal: Tick
+    incomingExternal: Tick | ViewDemo
     emittedEvents: FrameEvent
 }
 
@@ -109,6 +109,9 @@ const MON_DEAD = 3;
 const BLOCK_SHIFT = 7;            // 128-unit blockmap cells (tools/blockmap.py)
 const BLOCK_TREE_DEPTH = 5;
 const CHAIN_STALE_SECONDS = 4;    // START re-kicks the chain if no frame was rendered for this long
+const DEMO_FPS = 15;
+const DEMO_MAX_FRAMES = 6 * DEMO_FPS;  // bound startup, late requests and work after the last viewer leaves
+const DEMO_MIN_INTERVAL = 2;            // seconds between accepted VIEWs, shared by all viewers
 
 const OP_TICK = 0x444F4F4D;     // "DOOM"  external: enqueue inputs
 const OP_CONT = 0x434F4E54;     // "CONT"  internal from self: render the next queued input
@@ -116,19 +119,27 @@ const OP_RESET = 0x52534554;    // "RSET"  external: teleport the player back to
 const OP_START = 0x53545254;    // "STRT"  external: let the on-chain AI walk by itself (self-sustaining chain)
 const OP_STOP = 0x53544F50;     // "STOP"  external: stop the AI (the chain ends when the queue is empty)
 
-const ERR_BAD_OP = 130;
-const ERR_BAD_COUNT = 131;
-const ERR_OLD_BATCH = 132;
+enum Errors {
+    BadOp = 130
+    BadCount = 131
+    OldBatch = 132
+    LowBalance = 133
+}
 
 // ---------------------------------------------------------------------------------------------
 // Storage & messages
 // ---------------------------------------------------------------------------------------------
+struct DemoClock {
+    lastView: uint32 = 0  // block time at the last accepted VIEW
+    remaining: uint8 = 0  // frame attempts, including the next CONT
+}
+
 struct Storage {
     frameNo: uint32
     px: int32          // 16.16 fixed point map units
     py: int32
     angle: uint16      // 0..ANGLES-1
-    lastBatch: uint32  // id of the last batch appended to the queue
+    lastBatch: uint32  // last input batch id, or last VIEW timestamp on the watch-only demo
     qpos: uint8        // inputs already consumed from the head queue cell
     queue: cell?       // FIFO of inputs: cells [count:8, count x (turn:int8 fwd:int8 side:int8 flags:uint8)], ref0 = next
     held: cell?        // reorder buffer: batches that arrived ahead of lastBatch+1, sorted by id (see heldInsert)
@@ -140,6 +151,7 @@ struct Storage {
     gun: uint8         // muzzle flash frames left
     monsters: cell     // targets: count:4 then per monster x:int16 y:int16 z:int16 hp:uint8 state:uint4 timer:uint8
     level: cell        // see tools/level_encode.py
+    demo: DemoClock? = null  // non-null only on a dedicated, watch-only deployment
 }
 
 fun Storage.load(): Storage {
@@ -155,6 +167,10 @@ struct (0x444F4F4D) Tick {
     batchId: uint32
     count: uint8
     inputs: RemainingBitsAndRefs
+}
+
+struct (0x56494557) ViewDemo {   // "VIEW": public, no player inputs
+    sentAt: uint32
 }
 
 struct (0x4652414D) FrameEvent {   // "FRAM"
@@ -1179,10 +1195,46 @@ fun step(mutate st: Storage, hop: int) {
     val pixels = renderFrame(root, rootIsSS, cam, gun, st.gun > 0, bob);
     val queued = queuedCount(st.queue, st.qpos);
     emitFrame(st, viewz, pixels, queued, kills);
+    finishFrame(mutate st, queued, hop + 1);
+}
+
+// Count failed frames too: no bounce or duplicate VIEW can create extra render credit.
+fun finishFrame(mutate st: Storage, queued: int, nextHop: int) {
     st.lastStep = blockchain.now();
-    if (((queued > 0) | st.auto) & (contract.getOriginalBalance() > MIN_CHAIN_BALANCE)) {
-        sendContinue(hop + 1);
+    val funded = contract.getOriginalBalance() > MIN_CHAIN_BALANCE;
+    if (st.demo != null) {
+        var clock = st.demo;
+        clock.remaining = funded ? clock.remaining - 1 : 0;
+        st.auto = clock.remaining > 0;
+        st.demo = clock;
     }
+    if (((queued > 0) | st.auto) & funded) {
+        sendContinue(nextHop);
+    }
+}
+
+// TON processes messages in bursts. Allocate 15 frames per elapsed chain second, globally,
+// with at most six seconds in hand. A viewer can request work but cannot choose its amount.
+fun watchDemo(view: ViewDemo) {
+    var st = Storage.load();
+    assert (st.demo != null) throw Errors.BadOp;
+    var clock = st.demo;
+    val now = blockchain.now();
+    val elapsed = now - clock.lastView;
+    assert ((elapsed >= DEMO_MIN_INTERVAL) & (view.sentAt > st.lastBatch)
+        & (view.sentAt >= now - 10) & (view.sentAt <= now + 5)) throw Errors.OldBatch;
+    assert (contract.getOriginalBalance() > MIN_CHAIN_BALANCE) throw Errors.LowBalance;
+    acceptExternalMessage();
+    st.lastBatch = view.sentAt;
+    clock.lastView = now;
+    clock.remaining = min(DEMO_MAX_FRAMES, clock.remaining + elapsed * DEMO_FPS);
+    st.demo = clock;
+    // A renewal during a batch extends the same chain. The frame number identifies its next hop.
+    if (!st.auto | (now - st.lastStep > CHAIN_STALE_SECONDS)) {
+        sendContinue(st.frameNo);
+    }
+    st.auto = true;
+    st.save();
 }
 
 // The self-continuation is bounceable: if a frame transaction ever fails (out of gas), the bounce lands in
@@ -1205,6 +1257,13 @@ fun onBouncedMessage(in: InMessageBounced) {
         return;
     }
     var st = Storage.load();
+    if (st.demo != null) {
+        in.bouncedBody.skipBouncedPrefix();
+        val failed = Continue.fromSlice(in.bouncedBody);
+        if (!st.auto | (failed.hop != st.frameNo)) {
+            return;
+        }
+    }
     // the failed frame is skipped: drop its input, or (AI) turn a little so the retry renders another view
     val (_, _, _, _, found) = popInput(mutate st);
     if (!found) {
@@ -1216,10 +1275,7 @@ fun onBouncedMessage(in: InMessageBounced) {
     }
     st.rnd = (st.rnd * 1103515245 + 12345) & 0xFFFFFFFF;
     st.frameNo += 1;
-    st.lastStep = blockchain.now();
-    if (((queuedCount(st.queue, st.qpos) > 0) | st.auto) & (contract.getOriginalBalance() > MIN_CHAIN_BALANCE)) {
-        sendContinue(0);
-    }
+    finishFrame(mutate st, queuedCount(st.queue, st.qpos), st.demo == null ? 0 : st.frameNo);
     st.save();
 }
 
@@ -1242,6 +1298,9 @@ fun onInternalMessage(in: InMessage) {
                 return;
             }
             var st = Storage.load();
+            if ((st.demo != null) & (!st.auto | (msg.hop != st.frameNo))) {
+                return;
+            }
             step(mutate st, msg.hop);
             st.save();
         }
@@ -1251,6 +1310,7 @@ fun onInternalMessage(in: InMessage) {
                 return;
             }
             val back = createMessage({ bounce: false, value: 0, dest: st.owner, body: Withdraw {} });
+            // SAFETY: the stored owner is both the authenticated sender and the only destination.
             back.send(SEND_MODE_CARRY_ALL_BALANCE);
         }
         else => {
@@ -1260,6 +1320,10 @@ fun onInternalMessage(in: InMessage) {
 }
 
 fun onExternalMessage(inBody: slice) {
+    if (inBody.preloadUint(32) == 0x56494557) {
+        watchDemo(ViewDemo.fromSlice(inBody));
+        return;
+    }
     handleCommand(inBody, true);
 }
 
@@ -1271,6 +1335,11 @@ fun handleCommand(inBody: slice, isExternal: bool) {
     val op = body.loadUint(32);
     val batchId = body.loadUint(32);
     var st = Storage.load();
+    // Neither direct nor relayed commands can bypass the watch-only budget.
+    if (st.demo != null) {
+        assert (!isExternal) throw Errors.BadOp;
+        return;
+    }
     // ordering, like a game over UDP: batch lastBatch+1 is appended right away; batches ahead of it (same
     // block, random order; or their predecessor is late) wait in a small reorder buffer; when the buffer
     // is full or the oldest waited HELD_MAX_AGE seconds, the batches before it are declared lost in the
@@ -1278,7 +1347,7 @@ fun handleCommand(inBody: slice, isExternal: bool) {
     // not a stall. Old / duplicate ids are rejected before ACCEPT (free).
     val ahead = batchId - st.lastBatch;
     if (!((ahead >= 1) & (ahead <= MAX_BATCH_SKIP))) {
-        assert (!isExternal) throw ERR_OLD_BATCH;
+        assert (!isExternal) throw Errors.OldBatch;
         return;
     }
     if ((op == OP_START) | (op == OP_STOP)) {
@@ -1321,12 +1390,12 @@ fun handleCommand(inBody: slice, isExternal: bool) {
         return;
     }
     if (op != OP_TICK) {
-        assert (!isExternal) throw ERR_BAD_OP;
+        assert (!isExternal) throw Errors.BadOp;
         return;
     }
     val count = body.loadUint(8);
     if (!((count > 0) & (count <= MAX_INPUTS))) {
-        assert (!isExternal) throw ERR_BAD_COUNT;
+        assert (!isExternal) throw Errors.BadCount;
         return;
     }
     // the batch: [count:8, count x INPUT_BITS] (trailing bits, e.g. a resend nonce, are ignored)
@@ -1383,6 +1452,15 @@ get fun lastBatch(): int {
 get fun autoState(): (int, int, int) {
     val st = Storage.load();
     return (st.auto ? 1 : 0, st.turnDir, st.lastStep);
+}
+
+get fun demoState(): (int, int, int) {
+    val st = Storage.load();
+    if (st.demo == null) {
+        return (0, 0, 0);
+    }
+    val clock = st.demo;
+    return (DEMO_FPS, clock.lastView, clock.remaining);
 }
 
 // (dead, alive, count)

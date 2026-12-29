@@ -6,6 +6,7 @@
 
 (() => {
   const OP_FRAME = 0x4652414d;
+  const DEMO_FPS = 15;
   // config.js is generated from .env by `python3 tools/viewer_config.py` (not committed):
   //   window.DOOM_CONFIG = { addr: DOOM_ADDRESS, key: TONCENTER_TESTNET_API_KEY }
   // Without it (e.g. on GitHub Pages) the viewer polls toncenter once a second without an API key.
@@ -57,7 +58,7 @@
   const servers = [];
   if (SRV.demo) servers.push({ ...SRV.demo, watchOnly: true });   // first and selected by default
   servers.push(...SRV.servers);
-  if (params.get('addr')) servers.unshift({ name: 'custom ' + params.get('addr').slice(0, 8), addr: params.get('addr'), relays: [] });
+  if (params.get('addr') && params.get('addr') !== SRV.demo?.addr) servers.unshift({ name: 'custom ' + params.get('addr').slice(0, 8), addr: params.get('addr'), relays: [] });
   const status = new Map();   // addr -> { lastStep, at }
   let current = servers[0] || { name: '-', addr: '', relays: [] };
   const currentAddr = () => current.addr;
@@ -88,7 +89,8 @@
   }
   async function probe(sv) {
     try {
-      const r = await limited(() => api('/api/v3/runGetMethod', { address: sv.addr, method: 'autoState', stack: [] }), 0);
+      // Share read priority with the demo poll so the four server checks cannot starve.
+      const r = await limited(() => api('/api/v3/runGetMethod', { address: sv.addr, method: 'autoState', stack: [] }), current.watchOnly ? 1 : 0);
       const lastStep = parseInt(r.stack[2].value, 16);
       status.set(sv.addr, { lastStep, at: Date.now() });
     } catch (e) { status.set(sv.addr, { lastStep: -1, at: Date.now() }); }
@@ -118,7 +120,8 @@
     $('modeinfo').textContent = stream ? 'streaming (api key)'
       : key ? 'polling (api key)'
       : 'polling, no api key: ~1 request/s shared by frames and inputs; a free key from @tonapibot makes it ~4x faster';
-    $('fps').value = key ? '25' : '15';
+    $('fps').disabled = !!current.watchOnly;
+    $('fps').value = current.watchOnly ? DEMO_FPS : key ? '25' : '15';
     if (stream) connectWs(); else startPoll();
   }
 
@@ -142,6 +145,35 @@
     while ($('log').childNodes.length > 200) $('log').lastChild.remove();
   }
   function setStatus(s, cls) { $('status').textContent = s; $('status').className = cls || ''; }
+
+  // Only the published demo accepts VIEW. A visible, connected page renews a shared
+  // on-chain budget; closing it needs no final request and no viewer can stop another.
+  let viewTimer = null, viewPending = false;
+  function watchingDemo() {
+    return current.watchOnly && !paused && !document.hidden && (pollTimer !== null || ws?.readyState === 1);
+  }
+  async function requestDemo() {
+    if (viewPending || !watchingDemo()) return;
+    viewPending = true;
+    try {
+      await limited(() => {
+        if (!watchingDemo()) return;   // may have switched servers while rate limited
+        const body = Boc.beginCell().storeUint(0x56494557, 32).storeUint(Math.floor(Date.now() / 1000), 32);
+        const msg = externalMessage(currentAddr(), body.endCell());
+        return api('/api/v3/message', { boc: Boc.toBase64(Boc.serialize(msg)) });
+      }, 2);
+    } catch (e) {
+      // Another viewer may already have renewed this interval.
+      if (!/exit 132|duplicate/i.test(e.message)) log('demo renewal: ' + e.message, 'warn');
+    } finally { viewPending = false; }
+  }
+  function syncDemo() {
+    clearInterval(viewTimer);
+    if (!watchingDemo()) return;
+    requestDemo();
+    viewTimer = setInterval(requestDemo, 3500);
+  }
+  document.addEventListener('visibilitychange', syncDemo);
 
   // ---- decoding -------------------------------------------------------------------------------
   function decodeFrameBody(cell) {
@@ -207,6 +239,7 @@
       if (f.frameNo <= lastShown) continue; // already past it (e.g. history replay)
       queue.push(f);
       queue.sort((a, b) => a.frameNo - b.frameNo);
+      if (current.watchOnly && queue.length > 10 * DEMO_FPS) queue = queue.slice(-6 * DEMO_FPS);
       stat.lastNow = f.now;
       stat.latency = Date.now() / 1000 - f.now;
     }
@@ -261,13 +294,15 @@
     if (paused) return;
     const nominal = Math.max(1, Number($('fps').value) || 25);
     let fps = nominal;
-    if (playing) fps = queue.length > 4 ? nominal * 3 : queue.length > 1 ? nominal * 1.5 : nominal;   // latency first
+    if (current.watchOnly) fps = DEMO_FPS;
+    else if (playing) fps = queue.length > 4 ? nominal * 3 : queue.length > 1 ? nominal * 1.5 : nominal;   // latency first
     else if (queue.length > 40) fps = nominal * 3;
     else if (queue.length > 20) fps = nominal * 1.6;
     else if (queue.length > 12) fps = nominal * 1.2;
     else if (queue.length < 3) fps = nominal * 0.7;
     stat.playFps = fps;
     if (ts < nextAt || !queue.length) return;
+    if (current.watchOnly && ts - nextAt > 1000 / fps) nextAt = ts;
     nextAt = Math.max(nextAt + 1000 / fps, ts - 100);
     const f = queue.shift();
     lastShown = f.frameNo;
@@ -291,6 +326,7 @@
       setStatus(usePending() ? 'subscribed (ws, pending = emulated frames)' : 'subscribed (ws)', 'on');
       $('connect').classList.add('on');
       log('ws open, subscribed to ' + addr);
+      syncDemo();
       loadHistory(addr, key, 60);
     };
     ws.onmessage = (ev) => {
@@ -307,6 +343,7 @@
       clearInterval(pingTimer);
       if (ws !== sock) return;   // replaced or closed on purpose (disconnect / resubscribe)
       ws = null;
+      syncDemo();
       setStatus('ws closed ' + e.code, 'err'); $('connect').classList.remove('on'); log('ws closed ' + e.code + ' ' + e.reason, 'err');
       setTimeout(() => { if (!ws && !pollTimer) connectWs(); }, 2000);
     };
@@ -325,10 +362,11 @@
   async function loadHistory(addr, key, n) {
     try {
       const txs = await fetchTxs(addr, key, `limit=${n}&sort=desc`);
+      if (addr !== currentAddr()) return;
       txs.sort((a, b) => Number(a.lt) - Number(b.lt));
       for (const tx of txs) { ingestTx(tx); pollLt = Math.max(pollLt, Number(tx.lt)); }
-      // show the newest frame immediately, keep only a short tail to play
-      if (queue.length > 5) { queue = queue.slice(-5); }
+      // Buffer the latest demo frames while the first VIEW lands. Play prioritizes latency.
+      queue = queue.slice(current.watchOnly ? -4 * DEMO_FPS : -5);
       log(`history: ${txs.length} txs, ${queue.length} frames queued`);
     } catch (e) { log('history failed: ' + e.message, 'err'); }
   }
@@ -337,25 +375,32 @@
     const addr = currentAddr(), key = apiKey();
     if (!addr) { setStatus('no server', 'err'); return; }
     setStatus(key ? 'polling' : 'polling (no api key)', 'on'); $('poll').classList.add('on');
-    loadHistory(addr, key, 60);
-    let busy = false, backoff = 0;
+    let busy = true, backoff = 0;
     const interval = key ? 700 : DEFAULTS.pollMs;
-    pollTimer = setInterval(async () => {
-      if (busy || addr !== currentAddr()) return;
+    const timer = pollTimer = setInterval(async () => {
+      if (busy || addr !== currentAddr() || (current.watchOnly && !watchingDemo())) return;
       if (backoff > 0) { backoff--; return; }
       busy = true;
       try {
-        const txs = await fetchTxs(addr, key, `limit=${DEFAULTS.pollLimit}&sort=asc&start_lt=${pollLt + 1}`);
+        const qs = current.watchOnly
+          ? `limit=120&sort=desc&start_lt=${pollLt + 1}`  // resume near the live end after a hidden tab
+          : `limit=${DEFAULTS.pollLimit}&sort=asc&start_lt=${pollLt + 1}`;
+        const txs = await fetchTxs(addr, key, qs);
+        if (timer !== pollTimer) return;
+        if (current.watchOnly) txs.reverse();
         for (const tx of txs) { ingestTx(tx); pollLt = Math.max(pollLt, Number(tx.lt)); }
       } catch (e) {
         log('poll failed: ' + e.message, 'err');
         backoff = /429/.test(e.message) ? 2 : 1;   // rate limited: skip a couple of ticks
       } finally { busy = false; }
     }, interval);
+    syncDemo();
+    loadHistory(addr, key, 60).finally(() => { busy = false; });
   }
   function disconnect() {
     if (ws) { const w = ws; ws = null; try { w.close(); } catch (e) {} }
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    syncDemo();
     $('connect').classList.remove('on'); $('poll').classList.remove('on');
   }
 
@@ -431,6 +476,9 @@
     const r = await limited(() => api('/api/v3/runGetMethod', { address: addr, method: 'lastBatch', stack: [] }), 1);
     return parseInt(r.stack[0].value, 16);
   }
+  function externalMessage(addr, body) {
+    return Boc.beginCell().storeUint(2, 2).storeUint(0, 2).storeAddress(addr).storeCoins(0).storeBit(0).storeBit(1).storeRef(body).endCell();
+  }
   // The command external: straight to the contract, or to a relay with the contract's address in front
   // (contracts/Relay.tolk forwards the rest as an internal message to that address).
   function tickMessage(doomAddr, relayAddr, id, inputs, nonce) {
@@ -439,8 +487,7 @@
     body.storeUint(OP_TICK, 32).storeUint(id, 32).storeUint(inputs.length, 8);
     for (const [t, f, sd, fire] of inputs) body.storeInt(t, 8).storeInt(f, 8).storeInt(sd, 8).storeUint(fire, 8);
     if (nonce) body.storeUint(nonce, 32);   // resend: a different message hash gets a fresh broadcast
-    // ext_in_msg_info$10 src:addr_none dest import_fee:0 init:no body:^Cell
-    return Boc.beginCell().storeUint(2, 2).storeUint(0, 2).storeAddress(relayAddr || doomAddr).storeCoins(0).storeBit(0).storeBit(1).storeRef(body.endCell()).endCell();
+    return externalMessage(relayAddr || doomAddr, body.endCell());
   }
   async function flush(addr) {
     sending = true;
@@ -589,7 +636,7 @@
     const body = Boc.beginCell();
     if (relay) body.storeAddress(addr);
     body.storeUint(0x52534554, 32).storeUint(id, 32).storeInt(1056 << 16, 32).storeInt(-3616 << 16, 32).storeUint(128, 16);
-    const msg = Boc.beginCell().storeUint(2, 2).storeUint(0, 2).storeAddress(relay || addr).storeCoins(0).storeBit(0).storeBit(1).storeRef(body.endCell()).endCell();
+    const msg = externalMessage(relay || addr, body.endCell());
     try { await limited(() => api('/api/v3/message', { boc: Boc.toBase64(Boc.serialize(msg)) }), 3); log(`reset sent (batch ${id}): back to the start, targets revived`); if (playing) { lastAck = id; holdUntil = 0; } }
     catch (e) { log('reset rejected: ' + e.message, 'err'); }
   }
@@ -599,7 +646,7 @@
 
   $('connect').onclick = () => (ws ? disconnect() : connectWs());
   $('poll').onclick = () => (pollTimer ? disconnect() : startPoll());
-  $('pause').onclick = () => { paused = !paused; $('pause').classList.toggle('on', paused); };
+  $('pause').onclick = () => { paused = !paused; $('pause').classList.toggle('on', paused); syncDemo(); };
 
   // start on the AI demo (or ?addr=), connect, then fill in the server statuses
   renderServers();

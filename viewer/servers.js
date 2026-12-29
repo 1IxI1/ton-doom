@@ -227,7 +227,7 @@ window.DOOM_SERVERS = {
   }
  ],
  "demo": {
-  "name": "AI demo (watch only)",
-  "addr": "kQBThgWdct9avKvRxYsCC3QKKZLmLAmmY5GYCFVkYR-gsn-t"
+  "name": "AI demo (15 fps)",
+  "addr": "kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6"
  }
 };

@@ -85,13 +85,16 @@ six pistol hits each (they do not fight back).</p>
 <p id="about">Pick a <b>free</b> server and press <b>play</b>: the contract moves the player, renders every
 frame inside the TVM and emits it; this page only sends your keys to the chain and reads the frames back from
 testnet. A server counts as free when nobody moved there for 2 minutes (no locks: it is a testnet toy). The
-"AI demo" server is driven by an <b>on-chain AI</b> that probes the level's blockmap, turns away from walls and
-shoots now and then.
+"AI demo" server runs at <b>15 fps</b> while someone watches. The on-chain AI probes the level's blockmap,
+turns away from walls and shoots now and then. Pause or hide this tab to stop requesting frames.
 <a id="explorer" href="#" target="_blank" rel="noopener">contract in explorer</a> ·
 <a href="https://github.com/1IxI1/ton-doom" target="_blank" rel="noopener">source</a></p>
 <section id="frames">
 <h3>How a frame gets here</h3>
-<p>Every transaction of the contract renders exactly one frame and emits it as an <b>external-out message</b>
+<p>For the demo, visible viewers send a small <code>VIEW</code> message every few seconds. The contract
+grants 15 frames per elapsed second across all viewers, with up to 90 frames in reserve. When the last
+viewer leaves, it finishes those frames and stops.</p>
+<p>Each render transaction emits one frame as an <b>external-out message</b>
 (a message with no destination: the TVM's log channel, it costs nothing to deliver and is stored in the
 block with the transaction). The contract then sends itself a small internal message (<code>CONT</code>,
 0.1 GRAM) to render the next frame in the next transaction, up to ~10 frames per block. This page subscribes to

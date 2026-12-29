@@ -54,12 +54,12 @@ fun raiseGasLimit(limit: int) {
     testing.setConfig(cfg);
 }
 
-fun deployDoom(level: cell, value: coins = grams("50")): (address, Treasury) {
+fun deployDoom(level: cell, value: coins = grams("50"), demo: DemoClock? = null): (address, Treasury) {
     val deployer = testing.treasury("deployer");
     // player start of E1M1: (1056, -3616), angle 90 deg = 128 units
     val stateInit: ContractState = {
         code: build("Doom"),
-        data: Storage { frameNo: 0, px: 1056 << 16, py: -3616 << 16, angle: 128, lastBatch: 0, qpos: 0, queue: null, held: null, owner: deployer.address, auto: false, turnDir: 0, rnd: 1, lastStep: 0, gun: 0, monsters: level.beginParse().refAt(3).beginParse().refAt(2), level }.toCell(),
+        data: Storage { frameNo: 0, px: 1056 << 16, py: -3616 << 16, angle: 128, lastBatch: 0, qpos: 0, queue: null, held: null, owner: deployer.address, auto: demo != null && demo!.remaining > 0, turnDir: 0, rnd: 1, lastStep: demo == null ? 0 : demo!.lastView, gun: 0, monsters: level.beginParse().refAt(3).beginParse().refAt(2), level, demo }.toCell(),
     };
     val addr = AutoDeployAddress { stateInit }.calculateAddress();
     net.registerAddress(addr, "doom");
@@ -323,6 +323,92 @@ get fun `test owner can withdraw the balance, others cannot`() {
 
 fun controlBody(op: int, batchId: int): cell {
     return beginCell().storeUint(op, 32).storeUint(batchId, 32).endCell();
+}
+
+fun viewDemo(addr: address, sentAt: int): ExternalSendResult {
+    return net.sendExternal(net.createExternalMessage(addr, ViewDemo { sentAt }));
+}
+
+get fun `test demo shares 15 fps between viewers, stops at zero and bounds idle catch-up`() {
+    val now = 2000000000;
+    testing.setNow(now);
+    val (addr, _) = deployDoom(loadLevel(), grams("50"), DemoClock {});
+    val first = viewDemo(addr, now);
+    expect(first).toBeAccepted();
+    expect(first.unwrap()).toHaveAllSuccessfulTxs();
+    val g = loadGolden("assets/golden/ai.boc");
+    checkFrames(first.unwrap(), g, 0, g.count, false);
+    expect(net.runGetMethod<int>(addr, "frameNo")).toEqual(90);
+    val (fps, grant, left) = net.runGetMethod<(int, int, int)>(addr, "demoState");
+    expect(fps).toEqual(15);
+    expect(grant).toEqual(now);
+    expect(left).toEqual(0);
+    val (active, _, _) = net.runGetMethod<(int, int, int)>(addr, "autoState");
+    expect(active).toEqual(0);
+
+    // Neither another viewer in this window nor an old message in the next window buys frames.
+    testing.setNow(now + 1);
+    expect(viewDemo(addr, now + 1)).toBeNotAccepted();
+    testing.setNow(now + 3);
+    expect(viewDemo(addr, now)).toBeNotAccepted();
+    expect(viewDemo(addr, now + 3).unwrap()).toHaveAllSuccessfulTxs();
+    expect(net.runGetMethod<int>(addr, "frameNo")).toEqual(90 + 3 * 15);
+    testing.setNow(now + 3600);
+    expect(viewDemo(addr, now + 3600).unwrap()).toHaveAllSuccessfulTxs();
+    expect(net.runGetMethod<int>(addr, "frameNo")).toEqual(90 + 3 * 15 + 90);
+}
+
+get fun `test demo refuses expired, future, malformed and play commands before accept`() {
+    val now = 2000000000;
+    testing.setNow(now);
+    val level = loadLevel();
+    val (addr, deployer) = deployDoom(level, grams("50"), DemoClock {});
+    val (play, _) = deployDoom(level);
+    expect(viewDemo(play, now)).toBeNotAccepted();
+    expect(viewDemo(addr, now - 11)).toBeNotAccepted();
+    expect(viewDemo(addr, now + 6)).toBeNotAccepted();
+    val long = beginCell().storeUint(0x56494557, 32).storeUint(now, 32).storeUint(1, 1).endCell();
+    expect(net.sendExternal(net.createExternalMessage(addr, long))).toBeNotAccepted();
+    val start = controlBody(0x53545254, 1);
+    expect(net.sendExternal(net.createExternalMessage(addr, start))).toBeNotAccepted();
+    val tick = tickBody(loadGolden("assets/golden/still.boc"), 0, 1, 1);
+    expect(net.sendExternal(net.createExternalMessage(addr, tick))).toBeNotAccepted();
+    val relayed = net.send(deployer.address, createMessage({ bounce: false, dest: addr, value: grams("0.1"), body: start }));
+    expect(relayed).toHaveAllSuccessfulTxs();
+    expect(net.runGetMethod<int>(addr, "frameNo")).toEqual(0);
+}
+
+get fun `test demo renewal extends one live chain and recovers a stalled chain`() {
+    val now = 2000000000;
+    testing.setNow(now);
+    // A snapshot mid-batch with 12 outstanding frames and a CONT already in flight.
+    val (addr, _) = deployDoom(loadLevel(), grams("50"), DemoClock { lastView: now - 3, remaining: 12 });
+    expect(viewDemo(addr, now).unwrap().size()).toEqual(1);
+    val (_, _, left) = net.runGetMethod<(int, int, int)>(addr, "demoState");
+    expect(left).toEqual(12 + 3 * 15);
+    testing.setNow(now + 5);
+    expect(viewDemo(addr, now + 5).unwrap()).toHaveAllSuccessfulTxs();
+    expect(net.runGetMethod<int>(addr, "frameNo")).toEqual(90);
+}
+
+get fun `test demo stops on low balance and charges bounced frames against the cap`() {
+    val now = 2000000000;
+    testing.setNow(now);
+    val level = loadLevel();
+    val (low, _) = deployDoom(level, grams("0.65"), DemoClock {});
+    expect(viewDemo(low, now).unwrap()).toHaveAllSuccessfulTxs();
+    val n = net.runGetMethod<int>(low, "frameNo");
+    expect((n > 0) & (n < 90)).toEqual(true);
+    testing.setNow(now + 3);
+    expect(viewDemo(low, now + 3)).toBeNotAccepted();
+
+    val (addr, _) = deployDoom(level, grams("50"), DemoClock { lastView: 1 });
+    raiseGasLimit(920000);
+    val txs = viewDemo(addr, now + 3).unwrap();
+    expect(txs).toHaveFailedTx({ exitCode: -14 });
+    expect(net.runGetMethod<int>(addr, "frameNo")).toEqual(90);
+    val (_, _, left) = net.runGetMethod<(int, int, int)>(addr, "demoState");
+    expect(left).toEqual(0);
 }
 
 get fun `test wanderer AI matches the reference for 60 frames`() {

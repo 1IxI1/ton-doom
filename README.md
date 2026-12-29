@@ -9,24 +9,24 @@ from the chain by the viewer (right); on the left, the frame transactions arrivi
 ([mp4](docs/demo.mp4)). **Play it: https://1ixi1.github.io/ton-doom/** — pick a free server, press play,
 arrows / WASD walk, space fires; six imps to kill, reset revives them. Without an API key everything goes
 through toncenter at ~1 request/s (inputs reach the screen in ~3 s); paste a free toncenter testnet key
-(@tonapibot) for streaming and ~0.8 s. Or watch the "AI demo" server where the on-chain AI plays.*
+(@tonapibot) for streaming and ~0.8 s. Or watch the 15 fps AI demo: opening the page wakes it up.*
 
 Doom E1M1 rendered **inside the TVM** on TON testnet. The smart contract keeps the player state and the
 level's BSP tree, receives player inputs as external messages, renders 1-bit frames on-chain and emits
 each frame as an external-out message. A browser viewer subscribes to the contract on toncenter's
 streaming API and plays the frames back.
 
-Nothing is rendered off-chain: only `turn / forward / strafe` inputs go to the chain, and in the live
-deployment not even those: the player is an on-chain AI.
+The TVM renders every frame. In the demo the AI also decides where to move and when to shoot.
+Viewers only signal that someone is watching.
 
-Live AI demo (testnet): [`kQBThgWdct9avKvRxYsCC3QKKZLmLAmmY5GYCFVkYR-gsn-t`](https://testnet.tonviewer.com/kQBThgWdct9avKvRxYsCC3QKKZLmLAmmY5GYCFVkYR-gsn-t)
-(also on [actonscan](https://actonscan.com/address/kQBThgWdct9avKvRxYsCC3QKKZLmLAmmY5GYCFVkYR-gsn-t?network=testnet)).
-Every transaction there is one rendered frame; the four play servers are listed in `assets/servers.json`.
+Live AI demo (testnet): [`kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6`](https://testnet.tonviewer.com/kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6)
+(also on [actonscan](https://actonscan.com/address/kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6?network=testnet)).
+The demo and four play servers are listed in `assets/servers.json`.
 
 ## How it works
 
 ```
- inputs (3 bytes/frame) ──external──▶ Doom.tolk ──┬─▶ FrameEvent (ext-out, 80x120 1-bit)  ──▶ toncenter ──▶ viewer
+ inputs (4 bytes/frame) or VIEW ───▶ Doom.tolk ──┬─▶ FrameEvent (ext-out, 80x120 1-bit)  ──▶ toncenter ──▶ viewer
                                        ▲          └─▶ Continue (internal to itself, 0.1 TON)
                                        └──────────────────┘   one frame per transaction, up to ~10 per block
 ```
@@ -53,11 +53,19 @@ Every transaction there is one rendered frame; the four play servers are listed 
 * A gas guard keeps every transaction under 1M gas: when the budget (900k for rendering) is hit, the frame
   is emitted partial (`flags & 1`, far walls or sprites missing) instead of failing. Busy hangar views with
   several targets in sight are partial about a quarter of the time.
-* **Wanderer AI on-chain** (`STRT` / `STOP` externals): when the input queue is empty the contract drives
-  the player itself — three probes (ahead, ±45°) against a Doom-style blockmap of blocking lines, turning on
-  the spot when blocked, steering away from walls while walking, a little random drift (LCG in state). The
-  self-message chain then runs with no external process at all, until `STOP` or the balance drops below
-  0.4 TON. `tools/ai.py` + `tools/blockmap.py` are the bit-exact reference.
+* **AI demo on demand** (`DOOM_DEMO=1` at deployment): a visible, unpaused viewer sends
+  `VIEW` (`0x56494557`, `sentAt:uint32` Unix seconds) every 3.5 s. The contract replenishes a single shared
+  budget at 15 frames per elapsed **blockchain** second. It starts with at most 90 frames and caps the
+  remaining work at 90, even after long idle periods. A frame consumes one unit even if it bounces.
+  Blocks deliver frames in bursts; the viewer buffers them and plays at 15 fps with or without an API key.
+  Closing the last viewer lets the batch finish and the demo goes idle. Anyone can send `VIEW` on testnet;
+  a client that keeps sending requests can keep the demo running. Replays, stale timestamps, renewals
+  less than two chain seconds apart and commands for a play server are rejected before `ACCEPT`.
+  `demoState()` returns (fps, last renewal time, frames remaining). Rendering stops at the 0.4 GRAM reserve.
+* **Wanderer AI on-chain**: three probes (ahead, ±45°) against a Doom-style blockmap of blocking lines,
+  turning on the spot when blocked, steering away from walls while walking, a little random drift (LCG in
+  state). `tools/ai.py` + `tools/blockmap.py` are the bit-exact reference. Ordinary play deployments retain
+  the optional uncapped `STRT` / `STOP` controls.
 * **Pistol**: the weapon sprite (PISGA0 + muzzle flash PISFA0 from the WAD, downscaled and dithered by
   `tools/sprites.py`, stored in the level cell) is composited over every frame on-chain; it bobs while
   walking and fires now and then (a two-frame flash when the state LCG hits 1/64). No ammo.
@@ -90,9 +98,12 @@ Every transaction there is one rendered frame; the four play servers are listed 
 ```bash
 acton build && acton test                  # emulator: golden-frame tests, gas numbers
 acton script scripts/deploy.tolk --net testnet     # deploy (wallet main-w9), prints DOOM_ADDRESS
+DOOM_DEMO=1 acton script scripts/deploy.tolk --net testnet   # dedicated watch-only server
+# After changing demo.addr in assets/servers.json, regenerate the public server list:
+python3 tools/servers_config.py
 acton script scripts/topup.tolk --net testnet <addr> 50000      # top up; scripts/withdraw.tolk takes it back
 DOOM_ADDRESS=<addr> RELAY_COUNT=50 RELAY_GRAMS=100 acton script scripts/deploy-relays.tolk --net testnet   # play mode relays
-python3 tools/doom.py start                        # let the on-chain AI run (stop: doom.py stop)
+python3 tools/doom.py start                        # uncapped AI on a play server only (stop: doom.py stop)
 python3 tools/doom.py demo --rate 25 --batch 29   # feed the scripted E1M1 walk (address from .env)
 python3 tools/viewer_config.py && open viewer/index.html   # viewer config (address, key) from .env
 ```
