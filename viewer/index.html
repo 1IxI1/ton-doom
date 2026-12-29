@@ -1,133 +1,151 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<title>Doom on TON — viewer</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-  :root { color-scheme: dark; }
-  body { margin: 0; background: #0b0b0b; color: #ddd; font: 13px/1.4 ui-monospace, Menlo, monospace; }
-  header { display: flex; gap: 12px; align-items: center; padding: 8px 12px; background: #161616; flex-wrap: wrap; }
-  header .logo { height: 28px; image-rendering: auto; margin-right: 4px; }
-  header input { background: #222; color: #eee; border: 1px solid #444; padding: 4px 6px; font: inherit; }
-  header details { display: inline-block; }
-  header details summary { cursor: pointer; color: #9ab; }
-  header details[open] summary { margin-right: 8px; }
-  .dim { color: #888; }
-  header select { background: #222; color: #eee; border: 1px solid #444; padding: 4px 6px; font: inherit; }
-  header button { background: #333; color: #eee; border: 1px solid #555; padding: 4px 10px; font: inherit; cursor: pointer; }
-  header button.on { background: #2a5; color: #000; }
-  #about, #about-play { margin: 0; padding: 8px 12px 0; color: #999; max-width: 90ch; }
-  #frames { padding: 4px 12px 24px; color: #999; max-width: 90ch; }
-  #frames h3 { color: #ccc; font-size: 13px; margin: 14px 0 4px; }
-  #frames p { margin: 6px 0; }
-  #frames pre { background: #161616; border: 1px solid #2a2a2a; padding: 8px 10px; overflow-x: auto; color: #bbb; margin: 6px 0; }
-  #frames code { color: #bbb; }
-  main { display: flex; gap: 16px; padding: 12px; flex-wrap: wrap; align-items: flex-start; }
-  canvas { image-rendering: pixelated; image-rendering: crisp-edges; background: #000; border: 1px solid #333; }
-  canvas.emulated { border-color: #fa5; }
-  /* touch controls (shown on coarse-pointer devices): the screen turns / fires, the stick walks */
-  #touch { display: none; }
-  .mobile #touch { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 100%; }
-  #stick { position: relative; width: 150px; height: 150px; border-radius: 50%; background: #1a1a1a; border: 2px solid #333; touch-action: none; user-select: none; }
-  #knob { position: absolute; left: 50px; top: 50px; width: 50px; height: 50px; border-radius: 50%; background: #2a5; opacity: .8; pointer-events: none; }
-  #touchhint { color: #888; text-align: center; padding: 0 12px 12px; }
-  .mobile header { gap: 8px; padding: 6px 8px; }
-  .mobile main { flex-direction: column; gap: 8px; padding: 0; }
-  .mobile canvas { width: 100vw; height: 75vw; border: none; touch-action: none; }
-  .mobile #stats, .mobile #log, .mobile #playstats { padding: 0 8px; }
-  .mobile #hint { display: none; }
-  #stats { min-width: 34ch; white-space: pre; }
-  #log { max-height: 40vh; overflow: auto; white-space: pre; color: #9a9; font-size: 12px; }
-  #playstats { color: #fc6; white-space: pre-wrap; margin: 6px 0; }
-  #hint { color: #fc6; }
-  .warn { color: #fa5; }
-  .err { color: #f66; }
-  a { color: #8cf; }
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#110c0e">
+  <title>DOOM on TON</title>
+  <link rel="icon" href="skull.svg">
+  <link rel="preload" href="jersey10.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="game.css">
 </head>
-<body>
-<header>
-  <img class="logo" src="logo.png" alt="DOOM on TON" title="Doom on TON">
-  <label>server <select id="server"></select></label>
-  <button id="play">play</button>
-  <button id="reset" title="teleport to the start and revive the targets (RSET)">reset</button>
-  <button id="pause">pause</button>
-  <label title="optional: a free toncenter testnet api key (@tonapibot); with it frames stream over WebSocket and inputs go out 5x more often">api key <input id="key" type="password" placeholder="optional, faster" style="width:22ch" autocomplete="off"></label>
-  <span id="status" class="warn">idle</span>
-  <details class="more"><summary>more</summary>
-    <label>fps <input id="fps" value="15" style="width:5ch"></label>
-    <button id="connect">streaming</button>
-    <button id="poll">poll mode</button>
-    <label id="rateopt" title="inputs per second = on-chain frames per second; 10/s moves as fast (double steps) at half the gas and keeps the chain from lagging behind"><select id="rate"><option value="10" selected>10 inputs/s</option><option value="20">20 inputs/s</option></select></label>
-    <label id="pendingopt" title="min_finality=pending: toncenter emulates the transactions on receipt, ~0.3 s instead of ~1 s; frames are marked EMULATED until the block confirms them"><input type="checkbox" id="pending"> pending frames (emulated)</label>
-  </details>
-  <span id="modeinfo" class="dim"></span>
-  <span id="hint" hidden>arrows / WASD walk and turn, A D strafe, space fires</span>
-</header>
-<main>
-  <canvas id="screen" width="640" height="480"></canvas>
+<body data-mode="demo">
+<svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <filter id="bronze" color-interpolation-filters="sRGB">
+      <feColorMatrix values="0 1 0 0 0  0 1 0 0 0  0 1 0 0 0  0 0 0 1 0"/>
+      <feComponentTransfer>
+        <feFuncR type="table" tableValues=".13 .32 .76 .98 1 1 1 .98 .8 .6 .32"/>
+        <feFuncG type="table" tableValues=".06 .13 .31 .54 .72 .87 .83 .56 .25 .09 .03"/>
+        <feFuncB type="table" tableValues=".04 .05 .07 .12 .26 .5 .44 .12 .04 .02 .01"/>
+      </feComponentTransfer>
+    </filter>
+    <symbol id="pause-icon" viewBox="0 0 24 24"><path d="M5 4h5v16H5zm9 0h5v16h-5z"/></symbol>
+    <symbol id="resume-icon" viewBox="0 0 24 24"><path d="M6 3v18l15-9z"/></symbol>
+    <symbol id="expand-icon" viewBox="0 0 24 24"><path d="M2 2h8v3H5v5H2zm12 0h8v8h-3V5h-5zM2 14h3v5h5v3H2zm17 0h3v8h-8v-3h5z"/></symbol>
+    <symbol id="shrink-icon" viewBox="0 0 24 24"><path d="M7 2h3v8H2V7h5zm7 0h3v5h5v3h-8zM2 14h8v8H7v-5H2zm12 0h8v3h-5v5h-3z"/></symbol>
+    <symbol id="menu-icon" viewBox="0 0 24 24"><path d="M2 4h20v3H2zm0 7h20v3H2zm0 7h20v3H2z"/></symbol>
+    <symbol id="back-icon" viewBox="0 0 24 24"><path d="M2 10h3V7h3V4h4v4H9v2h13v4H9v2h3v4H8v-3H5v-3H2z"/></symbol>
+  </defs>
+</svg>
+
+<main id="console">
+  <h1 class="brand">
+    <img src="logo.png" width="246" height="118" alt="DOOM">
+    <span>ON <svg viewBox="0 0 24 22" aria-hidden="true"><path d="M3 2h18q2 0 1 2L12 20 2 4Q1 2 3 2M12 2v18" stroke="currentColor" fill="none" stroke-width="2.6" stroke-linejoin="round"/></svg> TON</span>
+  </h1>
+  <nav class="choices" id="main-menu" aria-label="Main menu">
+    <button id="play" class="selected"><span data-t="play">New game</span></button>
+    <button id="server"><span data-t="server">Server</span><small id="selection">Auto</small></button>
+    <button id="controls"><span data-t="controls">Controls</span></button>
+    <button id="settings"><span data-t="settings">Options</span></button>
+  </nav>
+  <a id="flow" href="https://testnet.tonviewer.com/transaction/270f90f7f6358aaf452a03fd57b4919eac03136e4a888d2d528eccb78efca2e7"
+     target="_blank" rel="noopener" data-label="frameLink">
+    <span>
+      <svg viewBox="0 0 28 24"><path d="M5 3h18v18H5zM9 0v4m5-4v4m5-4v4M9 20v4m5-4v4m5-4v4M1 7h4m-4 5h4m-4 5h4M23 7h4m-4 5h4m-4 5h4M12 9l-3 3 3 3m4-6 3 3-3 3"/></svg>
+      <b data-t="contract">Contract</b>
+    </span>
+    <i></i>
+    <span class="stored">
+      <svg viewBox="0 0 28 24"><path d="M3 6l11-5 11 5v12l-11 5-11-5zm0 0 11 5 11-5M14 11v12"/></svg>
+      <b data-t="block">Frame in TON block</b>
+    </span>
+    <i></i>
+    <span>
+      <svg viewBox="0 0 28 24"><path d="M2 2h24v16H2zM9 22h10m-5-4v4M6 6h16v8H6z"/></svg>
+      <b data-t="screen">Screen</b>
+    </span>
+  </a>
+  <section id="monitor" aria-label="E1M1">
+    <div class="display">
+      <canvas id="screen" width="640" height="480" tabindex="-1" aria-label="DOOM E1M1"></canvas>
+      <div id="overlay" hidden><span data-t="paused">Paused</span></div>
+    </div>
+    <div class="hud">
+      <span class="source"><i id="lamp"></i><span id="status" role="status">AI Demo</span></span>
+      <span id="level">E1M1 <span>/</span> <b data-t="hangar">Hangar</b></span>
+      <span id="kills" hidden><img src="skull.svg" alt=""><b id="score">0 / 6</b></span>
+      <div class="tools">
+        <a class="icon" id="github" href="https://github.com/1IxI1/ton-doom" target="_blank" rel="noopener" aria-label="GitHub" title="GitHub">
+          <svg viewBox="0 0 24 24"><path d="M12 .7a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.56v-2.23c-3.21.7-3.88-1.36-3.88-1.36-.52-1.34-1.28-1.69-1.28-1.69-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.04 1.77 2.71 1.26 3.37.97.1-.75.4-1.26.74-1.55-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.17 1.19a11.07 11.07 0 0 1 5.78 0c2.2-1.5 3.16-1.19 3.16-1.19.64 1.59.24 2.77.12 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.25c0 .31.21.68.8.56A11.5 11.5 0 0 0 12 .7z"/></svg>
+        </a>
+        <button id="pause" class="icon" data-label="pause"><svg><use href="#pause-icon"/></svg></button>
+        <button id="menu" hidden><svg><use href="#menu-icon"/></svg><span data-t="menu">Menu</span></button>
+        <button id="fullscreen" class="icon" data-label="expand"><svg><use href="#expand-icon"/></svg></button>
+      </div>
+    </div>
+    <i class="bolt tl"></i><i class="bolt tr"></i><i class="bolt bl"></i><i class="bolt br"></i>
+  </section>
+  <div id="turn">
+    <button id="left" data-label="left"><svg><use href="#back-icon"/></svg></button>
+    <span data-t="turn">Turn</span>
+    <button id="right" data-label="right"><svg><use href="#back-icon"/></svg></button>
+  </div>
   <div id="touch">
-    <div id="stick"><div id="knob"></div></div>
-    <div id="touchhint">left / right of the screen: turn · tap the pistol: fire · stick: walk and strafe</div>
+    <div id="stick" data-label="move"><div id="knob"></div></div>
+    <button id="fire" data-t="fire">Fire</button>
   </div>
-  <div>
-    <div id="stats"></div>
-    <div id="playstats"></div>
-    <div id="log"></div>
-  </div>
+  <div id="notice" role="status" hidden></div>
 </main>
-<p id="about-play" hidden><b>You are playing.</b> Every key sample (20 per second) becomes a 4-byte input
-<code>turn fwd strafe fire</code>; the page packs up to 29 of them into one external message every 0.5 s and
-sends it to the contract through toncenter. The contract moves the player (blockmap collisions, sliding along
-walls), renders the frame and emits it; what you see is read back from testnet. Six imps stand in the hangar:
-six pistol hits each (they do not fight back).</p>
-<p id="about">Pick a <b>free</b> server and press <b>play</b>: the contract moves the player, renders every
-frame inside the TVM and emits it; this page only sends your keys to the chain and reads the frames back from
-testnet. A server counts as free when nobody moved there for 2 minutes (no locks: it is a testnet toy). The
-"AI demo" server runs at <b>15 fps</b> while someone watches. The on-chain AI probes the level's blockmap,
-turns away from walls and shoots now and then. Pause or hide this tab to stop requesting frames.
-<a id="explorer" href="#" target="_blank" rel="noopener">contract in explorer</a> ·
-<a href="https://github.com/1IxI1/ton-doom" target="_blank" rel="noopener">source</a></p>
-<section id="frames">
-<h3>How a frame gets here</h3>
-<p>For the demo, visible viewers send a small <code>VIEW</code> message every few seconds. The contract
-grants 15 frames per elapsed second across all viewers, with up to 90 frames in reserve. When the last
-viewer leaves, it finishes those frames and stops.</p>
-<p>Each render transaction emits one frame as an <b>external-out message</b>
-(a message with no destination: the TVM's log channel, it costs nothing to deliver and is stored in the
-block with the transaction). The contract then sends itself a small internal message (<code>CONT</code>,
-0.1 GRAM) to render the next frame in the next transaction, up to ~10 frames per block. This page subscribes to
-the contract's transactions on toncenter (WebSocket streaming with an API key, or one poll of
-<code>/api/v3/transactions</code> per second without one) and decodes the body of every outgoing message
-that has an empty destination.</p>
-<p>The body is one cell plus a chain of cells (TL-B):</p>
-<pre>frame#4652414D            // "FRAM"
-  frameNo:uint32          // sequence number
-  w:uint16 h:uint16       // 80 x 120
-  px:int32 py:int32       // player position, 16.16 fixed point map units
-  angle:uint16            // 0..511, 512 units = 360 degrees
-  viewz:int16             // eye height (sector floor + 41)
-  flags:uint8             // bit 0: partial frame (gas budget hit mid-walk)
-  queued:uint16           // inputs still queued after this frame
-  pixels:^Cell            // the picture, see below
-  = FrameEvent;</pre>
-<p>The picture is <b>1 bit per pixel, stored by columns</b>, because the renderer works in columns like Doom's
-(each wall segment is drawn as a run of vertical spans). One column is a 120-bit integer: the most significant
-bit is the top row, 1 = lit. A cell holds at most 1023 bits, so 8 columns (960 bits) go into one cell and
-reference 0 points to the cell with the next 8; 80 columns make a chain of 10 cells, 1200 bytes per frame.
-Pixels are 2:1 tall, so 80x120 is shown as 4:3.</p>
-<p>Inside the contract the same column integer is the working data structure of the renderer: while the BSP
-tree is walked front to back, each column keeps the drawn pixels in its low 120 bits and the still-open
-ceiling..floor window in the bits above; an 80-bit mask marks columns that are fully closed, so later walls
-skip them (occlusion). Packing the frame at the end is just <code>column &amp; ((1 &lt;&lt; 120) - 1)</code> for
-each column. The decoder is ~30 lines: <code>viewer/boc.js</code> parses the BOC, <code>viewer/viewer.js</code>
-reads the fields above and paints the columns onto a canvas; <code>tools/doom.py frames</code> does the same
-into PNG files.</p>
-</section>
+
+<dialog id="panel" aria-labelledby="heading">
+  <header><button class="icon" id="back" data-label="back"><svg><use href="#back-icon"/></svg></button><h2 id="heading"></h2></header>
+  <section id="servers" hidden>
+    <div id="list"></div>
+    <p id="availability" role="status"></p>
+    <button id="refresh" class="action" data-t="refresh">Refresh</button>
+  </section>
+  <section id="keys" hidden>
+    <div class="keymap">
+      <div><span data-t="move">Move</span><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span></div>
+      <div><span data-t="turn">Turn</span><span><kbd>←</kbd><kbd>→</kbd></span></div>
+      <div><span data-t="fire">Fire</span><kbd data-t="space">Space</kbd></div>
+      <div><span data-t="menu">Menu</span><kbd>Esc</kbd></div>
+      <div><span data-t="expand">Fullscreen</span><kbd>F</kbd></div>
+    </div>
+    <p class="touch-help" data-t="touchHelp"></p>
+    <p data-t="goal"></p>
+  </section>
+  <section id="options" hidden>
+    <label><span data-t="language">Language</span>
+      <select id="lang"><option value="en">English</option><option value="ru">Русский</option></select>
+    </label>
+    <label><span data-t="scanlines">Scanlines</span><input type="checkbox" id="scanlines" checked></label>
+    <label for="key" data-t="api">Optional TON Center key</label>
+    <input id="key" type="password" placeholder="Testnet API key" autocomplete="off" spellcheck="false">
+    <p id="keyHelp"></p>
+    <button id="apply" class="action" data-t="done">Done</button>
+  </section>
+  <section class="choices" id="pause-menu" hidden>
+    <button id="resume"><span data-t="resume">Resume</span></button>
+    <button id="reset"><span data-t="restart">Restart level</span></button>
+    <button id="how"><span data-t="controls">Controls</span></button>
+    <button id="quit"><span data-t="quit">Main menu</span></button>
+  </section>
+  <section id="confirm" hidden>
+    <p data-t="resetHelp"></p>
+    <button class="action" id="confirm-reset" data-t="restart">Restart level</button>
+  </section>
+  <section id="joining" hidden>
+    <p id="join-status" role="status"></p>
+    <div class="progress"></div>
+    <p id="briefing"></p>
+    <button class="action" id="cancel" data-t="cancel">Cancel</button>
+  </section>
+  <section id="failure" hidden>
+    <p id="problem" role="alert"></p>
+    <button id="retry" class="action" data-t="retry">Try again</button>
+    <button id="pick" class="action secondary" data-t="choose">Choose server</button>
+  </section>
+</dialog>
 <script src="servers.js"></script>
-<script src="config.js"></script>
+<script>
+  if (location.protocol === 'file:' || ['localhost', '127.0.0.1'].includes(location.hostname))
+    document.write('<script src="config.js"><\/script>');
+</script>
 <script src="boc.js"></script>
+<script src="ton.js"></script>
 <script src="viewer.js"></script>
 </body>
 </html>

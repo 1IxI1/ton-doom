@@ -1,655 +1,586 @@
-// Doom on TON viewer: subscribes to the contract's transactions on toncenter (WebSocket streaming API,
-// min_finality = confirmed), decodes FrameEvent external-out messages and plays them back smoothly.
-//
-// Frames arrive in bursts (up to ~10 per 0.4 s block); we buffer them and play at a steady rate,
-// speeding up when the buffer grows and slowing down when it runs dry.
-
+// One screen, one active contract. New sessions cancel both queued and in-flight requests.
 (() => {
-  const OP_FRAME = 0x4652414d;
-  const DEMO_FPS = 15;
-  // config.js is generated from .env by `python3 tools/viewer_config.py` (not committed):
-  //   window.DOOM_CONFIG = { addr: DOOM_ADDRESS, key: TONCENTER_TESTNET_API_KEY }
-  // Without it (e.g. on GitHub Pages) the viewer polls toncenter once a second without an API key.
-  const CFG = window.DOOM_CONFIG || {};
-  // servers.js (committed): window.DOOM_SERVERS = { servers: [{ name, addr, relays: [...] }], demo: { name, addr } }
-  const SRV = window.DOOM_SERVERS || { servers: [], demo: null };
-  const DEFAULTS = {
-    base: 'testnet.toncenter.com',
-    pollMs: 1100,          // keyless polling interval (toncenter allows ~1 request/s without a key)
-    pollLimit: 60,
-    freeAfterS: 120,       // a server with no frame for this long is free to take
+  const $ = id => document.getElementById(id);
+  const panel = $('panel'), canvas = $('screen'), ctx = canvas.getContext('2d');
+  const touch = matchMedia('(pointer:coarse)').matches;
+  const DEMO_FPS = 15, FREE_AFTER = 120;
+  const demo = { ...window.DOOM_SERVERS.demo, watchOnly: true };
+  const servers = window.DOOM_SERVERS.servers.map((s, i) => ({...s, number: i + 1, nextRelay: 0}));
+  const custom = new URLSearchParams(location.search).get('addr');
+  let choice = servers.find(s => s.addr === custom) || null;
+  if (!choice && custom !== demo.addr && /^[A-Za-z0-9_-]{48}$/.test(custom || '')) {
+    choice = { addr: custom, number: 0, nextRelay: 0 };
+    servers.push(choice);
+  }
+  const number = sv => String(sv.number).padStart(2, '0');
+  const copy = {
+    en: {
+      play: 'New game', server: 'Server', auto: 'Auto', controls: 'Controls', settings: 'Options',
+      contract: 'Contract', block: 'Frame in TON block', screen: 'Screen', frameLink: 'Each frame is stored in a transaction in a TON block. View this frame ↗',
+      demo: 'AI demo', hangar: 'Hangar', pause: 'Pause', paused: 'Paused', resume: 'Resume',
+      menu: 'Menu', expand: 'Fullscreen', shrink: 'Exit fullscreen', back: 'Back',
+      servers: 'Servers', free: 'Free', busy: 'In use', offline: 'Offline', check: 'Checking…', refresh: 'Refresh',
+      choose: 'Choose server', autoHelp: 'Auto picks a free server when you start a new game.',
+      move: 'Move', turn: 'Turn', left: 'Turn left', right: 'Turn right', fire: 'Fire', space: 'Space', goal: 'Clear the hangar. Six hits take down an imp.',
+      touchHelp: 'Move with the stick. Hold the left or right side of the screen to turn. Tap Fire to shoot.',
+      language: 'Language', scanlines: 'Scanlines', api: 'TON Center key (optional)', done: 'Done',
+      keyHelp: 'A testnet key speeds up controls. It stays in this tab until you reload.',
+      activeKey: 'Key in use. Clear the field and press Done to remove it.',
+      badKey: 'Key rejected. Playing without a key.',
+      restart: 'Restart level', resetHelp: 'Return to the start and bring all six enemies back?', quit: 'Main menu',
+      joining: 'E1M1 / Hangar', finding: 'Finding a free server…', entering: 'Entering server', cancel: 'Cancel',
+      keysHelp: 'WASD to move · ← → to turn · Space to fire',
+      failure: 'Cannot start', retry: 'Try again', taken: 'That server is in use. Pick another or use Auto.',
+      full: 'All servers are in use. Try again in a minute.', network: 'Could not reach the game. Check your connection and try again.',
+      reconnect: 'Reconnecting', waiting: 'Connecting', clear: 'Hangar cleared!', custom: 'Custom',
+    },
+    ru: {
+      play: 'Новая игра', server: 'Сервер', auto: 'Авто', controls: 'Управление', settings: 'Настройки',
+      contract: 'Контракт', block: 'Кадр в блоке TON', screen: 'Экран', frameLink: 'Кадр хранится в транзакции внутри блока TON. Открыть кадр ↗',
+      demo: 'Демо ИИ', hangar: 'Ангар', pause: 'Пауза', paused: 'Пауза', resume: 'Продолжить',
+      menu: 'Меню', expand: 'На весь экран', shrink: 'Свернуть', back: 'Назад',
+      servers: 'Серверы', free: 'Свободен', busy: 'Занят', offline: 'Недоступен', check: 'Проверка…', refresh: 'Обновить',
+      choose: 'Выбрать сервер', autoHelp: 'В режиме «Авто» игра сама выберет свободный сервер при старте.',
+      move: 'Движение', turn: 'Поворот', left: 'Повернуть влево', right: 'Повернуть вправо', fire: 'Огонь', space: 'Пробел', goal: 'Зачисти ангар. На каждого импа нужно шесть попаданий.',
+      touchHelp: 'Двигайся джойстиком. Для поворота зажми левую или правую половину экрана. Стреляй кнопкой «Огонь».',
+      language: 'Язык', scanlines: 'Эффект ЭЛТ', api: 'Ключ TON Center (необязательно)', done: 'Готово',
+      keyHelp: 'Ключ тестнета ускоряет управление. Он действует в этой вкладке до перезагрузки.',
+      activeKey: 'Ключ подключён. Чтобы убрать его, очисти поле и нажми «Готово».',
+      badKey: 'Ключ отклонён. Игра продолжится без ключа.',
+      restart: 'Начать заново', resetHelp: 'Вернуться в начало уровня и оживить всех шестерых врагов?', quit: 'Главное меню',
+      joining: 'E1M1 / Ангар', finding: 'Ищем свободный сервер…', entering: 'Входим на сервер', cancel: 'Отмена',
+      keysHelp: 'WASD — движение · ← → — поворот · Пробел — огонь',
+      failure: 'Ошибка входа', retry: 'Повторить', taken: 'Этот сервер занят. Выбери другой или включи «Авто».',
+      full: 'Все серверы заняты. Попробуй через минуту.', network: 'Нет связи с игрой. Проверь подключение и попробуй снова.',
+      reconnect: 'Нет связи', waiting: 'Подключение', clear: 'Ангар зачищен!', custom: 'Свой',
+    },
   };
-
-  const $ = (id) => document.getElementById(id);
-  const params = new URLSearchParams(location.search);
-
-  // ---- API key: optional (toncenter, free from @tonapibot); with it: streaming + fast input, without: 1 req/s
-  try { const k = localStorage.getItem('doom.key'); $('key').value = k !== null ? k : (CFG.key || ''); } catch (e) { $('key').value = CFG.key || ''; }
-  const apiKey = () => $('key').value.trim();
-  const hasKey = () => apiKey() !== '';
-  $('key').onchange = () => { try { localStorage.setItem('doom.key', apiKey()); } catch (e) {} applyMode(); };
-  const usePending = () => hasKey() && $('pending').checked;
-  $('pending').onchange = () => { if (ws) connectWs(); };
-
-  // ---- keyless rate limiter: every toncenter request goes through one queue, ~1 per second, sends first
-  const rl = { q: [], busy: false, nextAt: 0, gapMs: 1200 };
-  function limited(fn, prio) {
-    if (hasKey()) return fn();
-    return new Promise((resolve, reject) => {
-      rl.q.push({ fn, prio, resolve, reject });
-      rl.q.sort((a, b) => b.prio - a.prio);
-      pumpRl();
-    });
-  }
-  function pumpRl() {
-    if (rl.busy || !rl.q.length) return;
-    const wait = Math.max(0, rl.nextAt - performance.now());
-    rl.busy = true;
-    setTimeout(async () => {
-      const job = rl.q.shift();
-      rl.nextAt = performance.now() + rl.gapMs;
-      try { job.resolve(await job.fn()); } catch (e) { job.reject(e); }
-      rl.busy = false;
-      pumpRl();
-    }, wait);
-  }
-
-  // ---- servers -----------------------------------------------------------------------------------
-  const servers = [];
-  if (SRV.demo) servers.push({ ...SRV.demo, watchOnly: true });   // first and selected by default
-  servers.push(...SRV.servers);
-  if (params.get('addr') && params.get('addr') !== SRV.demo?.addr) servers.unshift({ name: 'custom ' + params.get('addr').slice(0, 8), addr: params.get('addr'), relays: [] });
-  const status = new Map();   // addr -> { lastStep, at }
-  let current = servers[0] || { name: '-', addr: '', relays: [] };
-  const currentAddr = () => current.addr;
-  const relays = () => (current.relays || []);
-  function serverLabel(sv) {
-    const st = status.get(sv.addr);
-    let tag = '';
-    if (sv.watchOnly) tag = 'watch only';
-    else if (!st) tag = 'checking…';
-    else if (st.lastStep === 0) tag = 'free';
-    else {
-      const idle = Math.max(0, Math.floor(Date.now() / 1000 - st.lastStep));
-      tag = idle > DEFAULTS.freeAfterS ? `free (${idle >= 3600 ? Math.floor(idle / 3600) + ' h' : idle >= 60 ? Math.floor(idle / 60) + ' min' : idle + ' s'} idle)` : `busy (moved ${idle} s ago)`;
-    }
-    return `${sv.name} · ${tag}`;
-  }
-  function renderServers() {
-    const sel = $('server');
-    const cur = sel.value;
-    sel.innerHTML = '';
-    for (const sv of servers) {
-      const o = document.createElement('option');
-      o.value = sv.addr; o.textContent = serverLabel(sv);
-      sel.appendChild(o);
-    }
-    sel.value = cur && servers.some(sv => sv.addr === cur) ? cur : current.addr;
-    $('explorer').href = 'https://testnet.tonviewer.com/' + current.addr;
-  }
-  async function probe(sv) {
+  function pref(name, value) {
     try {
-      // Share read priority with the demo poll so the four server checks cannot starve.
-      const r = await limited(() => api('/api/v3/runGetMethod', { address: sv.addr, method: 'autoState', stack: [] }), current.watchOnly ? 1 : 0);
-      const lastStep = parseInt(r.stack[2].value, 16);
-      status.set(sv.addr, { lastStep, at: Date.now() });
-    } catch (e) { status.set(sv.addr, { lastStep: -1, at: Date.now() }); }
-    renderServers();
+      if (value !== undefined) localStorage.setItem('doom.' + name, value);
+      return localStorage.getItem('doom.' + name);
+    } catch { return null; }
   }
-  async function probeAll() { for (const sv of servers) if (!sv.watchOnly) await probe(sv); }
-  function isFree(sv) { const st = status.get(sv.addr); return st && (st.lastStep === 0 || Date.now() / 1000 - st.lastStep > DEFAULTS.freeAfterS); }
-  function selectServer(addr) {
-    const sv = servers.find(x => x.addr === addr);
-    if (!sv) return;
-    if (playing) stopPlay();
-    current = sv;
-    seen.clear(); queue = []; lastShown = 0; pollLt = 0;
-    renderServers();
-    applyMode();
-    log(`server: ${sv.name} ${sv.addr}`);
+  let lang = pref('lang') || (navigator.language.startsWith('ru') ? 'ru' : 'en');
+  const t = id => copy[lang]?.[id] || copy.en[id];
+  const serverName = sv => sv.number ? `${t('server')} ${number(sv)}` : t('custom');
+  const previewLink = $('flow').href;
+  let current = demo, page = '', paused = false, expanded = false, connected = 'wait';
+  let session = new AbortController(), pollTimer, viewTimer, playTimers = [], listRequest;
+  let lastLt = 0, lastShown = 0, queue = [], nextAt = 0;
+  let noticeTimer;
+  function notice(id) {
+    clearTimeout(noticeTimer);
+    $('notice').textContent = t(id);
+    $('notice').hidden = false;
+    noticeTimer = setTimeout(() => { $('notice').hidden = true; }, 3500);
   }
-  $('server').onchange = () => selectServer($('server').value);
-  setInterval(() => { if (!current.watchOnly) probe(current); renderServers(); }, 20000);
+  function icon(id, name, label) {
+    $(id).querySelector('use').setAttribute('href', `#${name}-icon`);
+    $(id).title = $(id).ariaLabel = t(label);
+  }
+  function status(state = connected) {
+    connected = state;
+    $('status').textContent = state === 'off' ? t('reconnect') : state === 'wait' ? t('waiting') :
+      current.watchOnly ? t('demo') : serverName(current);
+    $('lamp').dataset.state = paused ? 'off' : state;
+  }
+  function updateUI() {
+    const show = current.watchOnly;
+    document.documentElement.lang = lang;
+    document.body.dataset.mode = show ? 'demo' : 'play';
+    document.body.classList.toggle('expanded', expanded);
+    document.body.classList.toggle('clean', !$('scanlines').checked);
+    document.querySelectorAll('[data-t]').forEach(el => { el.textContent = t(el.dataset.t); });
+    document.querySelectorAll('[data-label]').forEach(el => { el.title = el.ariaLabel = t(el.dataset.label); });
+    $('selection').textContent = choice ? (choice.number ? number(choice) : t('custom')) : t('auto');
+    $('pause').hidden = !show;
+    $('menu').hidden = $('kills').hidden = show;
+    $('overlay').hidden = !paused || !show;
+    $('level').hidden = !show && innerWidth < 800;
+    icon('pause', paused ? 'resume' : 'pause', paused ? 'resume' : 'pause');
+    icon('fullscreen', expanded ? 'shrink' : 'expand', expanded ? 'shrink' : 'expand');
+    status();
+  }
+  $('scanlines').checked = pref('scanlines') !== 'off';
+  $('lang').value = lang;
+  $('scanlines').onchange = () => {
+    pref('scanlines', $('scanlines').checked ? 'on' : 'off');
+    updateUI();
+  };
+  $('lang').onchange = () => {
+    lang = $('lang').value;
+    pref('lang', lang);
+    updateUI();
+    $('heading').textContent = t('settings');
+    $('keyHelp').textContent = t(Ton.hasKey() ? 'activeKey' : 'keyHelp');
+  };
+  const mask = '••••••••';
+  $('settings').onclick = () => {
+    $('key').value = Ton.hasKey() ? mask : '';
+    $('keyHelp').textContent = t(Ton.hasKey() ? 'activeKey' : 'keyHelp');
+    showPanel('options');
+  };
+  $('key').onfocus = () => $('key').select();
+  $('apply').onclick = () => {
+    if ($('key').value !== mask) Ton.setKey($('key').value);
+    back();
+  };
+  window.addEventListener('keyrejected', () => notice('badKey'));
 
-  // ---- transport by mode: key -> streaming (WebSocket, ~0.4 s), no key -> polling (~1 req/s) ---------
-  // the AI demo is polled even with a key (nothing to react to, no need for the stream); "streaming" under "more" still works
-  function applyMode() {
-    const key = hasKey();
-    const stream = key && !current.watchOnly;
-    $('pendingopt').hidden = !key;
-    $('modeinfo').textContent = stream ? 'streaming (api key)'
-      : key ? 'polling (api key)'
-      : 'polling, no api key: ~1 request/s shared by frames and inputs; a free key from @tonapibot makes it ~4x faster';
-    $('fps').disabled = !!current.watchOnly;
-    $('fps').value = current.watchOnly ? DEMO_FPS : key ? '25' : '15';
-    if (stream) connectWs(); else startPoll();
+  // Menu, dialogs and keyboard navigation.
+  const titles = { servers:'servers', keys:'controls', options:'settings', 'pause-menu':'paused', confirm:'restart', joining:'joining', failure:'failure' };
+  function select(button) {
+    for (const other of button.parentElement.children) other.classList.toggle('selected', other === button);
   }
+  document.querySelectorAll('.choices button').forEach(button => {
+    button.onpointerenter = button.onfocus = () => select(button);
+  });
+  function showPanel(id) {
+    listRequest?.abort();
+    $('key').value = id === 'options' ? $('key').value : '';
+    page = id;
+    release();
+    for (const section of panel.querySelectorAll('section')) section.hidden = section.id !== id;
+    if (id) {
+      $('heading').textContent = t(titles[id]);
+      if (!panel.open) panel.showModal();
+      const first = $(id).querySelector('button:not(:disabled), select');
+      first?.focus({preventScroll: true});
+    } else {
+      panel.close();
+      if (!current.watchOnly) canvas.focus({preventScroll: true});
+    }
+    syncDemo();
+  }
+  function back() {
+    if (page === 'joining' || page === 'failure') return mainMenu();
+    if (!current.watchOnly && page !== 'pause-menu') return showPanel('pause-menu');
+    showPanel('');
+  }
+  panel.oncancel = e => { e.preventDefault(); back(); };
+  $('back').onclick = $('cancel').onclick = $('resume').onclick = back;
+  $('controls').onclick = $('how').onclick = () => showPanel('keys');
+  $('menu').onclick = () => showPanel('pause-menu');
+  $('reset').onclick = () => showPanel('confirm');
+  $('pause').onclick = () => { paused = !paused; updateUI(); syncDemo(); };
+  $('quit').onclick = mainMenu;
+  function mainMenu() {
+    endSession();
+    current = demo;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    $('flow').href = previewLink;
+    paused = false;
+    expanded = false;
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    select($('play'));
+    showPanel('');
+    updateUI();
+    startPoll();
+    $('play').focus({preventScroll: true});
+  }
+  function fullscreen() {
+    expanded = !expanded;
+    updateUI();
+    // CSS focus mode also works on phones without the Fullscreen API.
+    if (expanded) document.documentElement.requestFullscreen?.().catch(() => {});
+    else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (!current.watchOnly) canvas.focus({preventScroll: true});
+  }
+  document.addEventListener('fullscreenchange', () => { expanded = !!document.fullscreenElement; updateUI(); });
+  $('fullscreen').onclick = fullscreen;
+  window.addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey || /INPUT|SELECT/.test(e.target.tagName)) return;
+    if (e.code === 'Enter' && e.repeat) { e.preventDefault(); return; }
+    if (e.code === 'Escape' && !panel.open && !e.repeat) {
+      e.preventDefault();
+      if (expanded) fullscreen();
+      else if (!current.watchOnly) showPanel('pause-menu');
+      else $('pause').click();
+      return;
+    }
+    if (!page && e.code === 'KeyF' && !e.repeat) { fullscreen(); return; }
+    const menu = page ? $(page) : current.watchOnly && !expanded ? $('main-menu') : null;
+    if (menu && ['ArrowDown','ArrowUp'].includes(e.code)) {
+      e.preventDefault();
+      const items = [...menu.querySelectorAll('button:not(:disabled)')];
+      const selected = menu.querySelector('.selected') || document.activeElement;
+      const at = items.indexOf(selected);
+      items[(at + (e.code === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+    } else if (menu && e.code === 'Enter' && e.target === document.body) {
+      e.preventDefault();  // focus moves to Cancel in the loading dialog during this same keydown
+      menu.querySelector('.selected')?.click();
+    }
+  });
 
-  const canvas = $('screen');
-  const ctx = canvas.getContext('2d');
+  // A server has no exclusive lock. Re-check the actual contract before a new game.
+  function available(sv, state) {
+    const local = sv.own !== undefined && state && state.batch >= sv.own && state.batch <= (sv.submitted ?? sv.own);
+    return state && !state.auto && (local || Date.now()/1000 - state.lastStep > FREE_AFTER);
+  }
+  function listServers(states) {
+    const list = $('list');
+    list.replaceChildren();
+    for (const [i, sv] of [null, ...servers].entries()) {
+      const state = states?.[i-1];
+      const free = sv && available(sv, state);
+      const button = document.createElement('button');
+      button.textContent = sv ? serverName(sv) : t('auto');
+      button.disabled = !!sv && !free;
+      button.classList.toggle('active', choice === sv);
+      button.classList.toggle('free', !!free);
+      const tag = document.createElement('small');
+      tag.textContent = !sv ? (choice ? '' : '✓') : !states ? t('check') : !state ? t('offline') : t(free ? 'free' : 'busy');
+      button.append(tag);
+      button.onclick = () => { choice = sv; updateUI(); back(); };
+      list.append(button);
+    }
+  }
+  async function refreshServers() {
+    listRequest?.abort();
+    const request = listRequest = new AbortController();
+    listServers(null);
+    $('refresh').disabled = true;
+    $('availability').textContent = t('autoHelp');
+    try {
+      const states = await Ton.states(servers, request.signal);
+      if (!request.signal.aborted) listServers(states);
+    } catch {
+      if (request.signal.aborted) return;
+      listServers([]);
+      $('availability').textContent = t('network');
+    } finally { if (listRequest === request) $('refresh').disabled = false; }
+  }
+  $('server').onclick = $('pick').onclick = () => {
+    if (page === 'failure') mainMenu();
+    showPanel('servers');
+    refreshServers();
+  };
+  $('refresh').onclick = refreshServers;
+
+  // Decode only confirmed transactions. The little diagram opens the transaction
+  // for the frame being displayed, including when playback is paused.
+  const off = document.createElement('canvas');
+  off.width = 80; off.height = 120;
+  const pixels = off.getContext('2d'), picture = pixels.createImageData(80, 120);
   ctx.imageSmoothingEnabled = false;
-  let off = null; // offscreen canvas at native resolution
-
-  const seen = new Map();   // frameNo -> frame
-  let queue = [];           // frames waiting to be shown (sorted by frameNo)
-  let lastShown = 0;
-  let paused = false;
-  let ws = null, pollTimer = null, pollLt = 0;
-  const stat = { received: 0, dup: 0, shown: 0, partial: 0, lastNow: 0, latency: 0, gas: 0, queued: 0, playFps: 25, confirmed: 0, mispredict: 0 };
-
-  function log(msg, cls) {
-    const el = document.createElement('div');
-    if (cls) el.className = cls;
-    el.textContent = new Date().toLocaleTimeString() + ' ' + msg;
-    $('log').prepend(el);
-    while ($('log').childNodes.length > 200) $('log').lastChild.remove();
-  }
-  function setStatus(s, cls) { $('status').textContent = s; $('status').className = cls || ''; }
-
-  // Only the published demo accepts VIEW. A visible, connected page renews a shared
-  // on-chain budget; closing it needs no final request and no viewer can stop another.
-  let viewTimer = null, viewPending = false;
-  function watchingDemo() {
-    return current.watchOnly && !paused && !document.hidden && (pollTimer !== null || ws?.readyState === 1);
-  }
-  async function requestDemo() {
-    if (viewPending || !watchingDemo()) return;
-    viewPending = true;
-    try {
-      await limited(() => {
-        if (!watchingDemo()) return;   // may have switched servers while rate limited
-        const body = Boc.beginCell().storeUint(0x56494557, 32).storeUint(Math.floor(Date.now() / 1000), 32);
-        const msg = externalMessage(currentAddr(), body.endCell());
-        return api('/api/v3/message', { boc: Boc.toBase64(Boc.serialize(msg)) });
-      }, 2);
-    } catch (e) {
-      // Another viewer may already have renewed this interval.
-      if (!/exit 132|duplicate/i.test(e.message)) log('demo renewal: ' + e.message, 'warn');
-    } finally { viewPending = false; }
-  }
-  function syncDemo() {
-    clearInterval(viewTimer);
-    if (!watchingDemo()) return;
-    requestDemo();
-    viewTimer = setInterval(requestDemo, 3500);
-  }
-  document.addEventListener('visibilitychange', syncDemo);
-
-  // ---- decoding -------------------------------------------------------------------------------
-  function decodeFrameBody(cell) {
-    const s = cell.beginParse();
-    if (s.remainingBits < 32 || s.loadUint(32) !== OP_FRAME) return null;
-    const f = {
-      frameNo: s.loadUint(32), w: s.loadUint(16), h: s.loadUint(16),
-      px: s.loadInt(32), py: s.loadInt(32), angle: s.loadUint(16), viewz: s.loadInt(16),
-      flags: s.loadUint(8), queued: s.loadUint(16),
-    };
-    f.kills = s.remainingBits >= 8 ? s.loadUint(8) : null;   // targets killed so far (contracts with monsters)
-    const cols = [];
-    let c = s.loadRef();
-    while (c && cols.length < f.w) {
-      const cs = c.beginParse();
-      while (cs.remainingBits >= f.h && cols.length < f.w) cols.push(cs.loadBits(f.h));
-      c = cs.remainingRefs ? cs.loadRef() : null;
-    }
-    f.columns = cols;
-    return f;
-  }
-
-  function framesFromTx(tx) {
-    const out = [];
-    for (const m of tx.out_msgs || []) {
-      if (m.destination) continue;
-      const b64 = m.message_content && m.message_content.body;
-      if (!b64) continue;
-      let f = null;
-      try { f = decodeFrameBody(Boc.parse(Boc.fromBase64(b64))); } catch (e) { continue; }
-      if (!f) continue;
-      f.lt = Number(tx.lt); f.now = Number(tx.now);
-      f.gas = Number(((tx.description || {}).compute_ph || {}).gas_used || 0);
-      out.push(f);
-    }
-    return out;
-  }
-
-  function sameColumns(a, b) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) { const x = a[i], y = b[i]; if (x.length !== y.length) return false; for (let j = 0; j < x.length; j++) if (x[j] !== y[j]) return false; }
-    return true;
-  }
-  function ingestTx(tx, finality) {
-    if (finality !== 'pending') ackFromTx(tx);
-    for (const f of framesFromTx(tx)) {
-      f.finality = finality || 'confirmed';
-      stat.received++;
-      const old = seen.get(f.frameNo);
-      if (old) {
-        // an emulated (pending) frame gets replaced by the real one; count and redraw if it differed
-        if (old.finality === 'pending' && f.finality !== 'pending') {
-          const same = sameColumns(old.columns, f.columns) && old.px === f.px && old.py === f.py && old.angle === f.angle;
-          if (!same) { stat.mispredict++; log(`emulated frame ${f.frameNo} differed from the chain, corrected`, 'warn'); }
-          old.finality = f.finality; old.columns = f.columns; old.px = f.px; old.py = f.py; old.angle = f.angle; old.flags = f.flags; old.now = f.now;
-          stat.confirmed = Math.max(stat.confirmed, f.frameNo);
-          if (f.frameNo === lastShown) drawFrame(old);   // refresh the badge (and the picture if it differed)
-        } else { stat.dup++; }
-        continue;
-      }
-      if (f.finality !== 'pending') stat.confirmed = Math.max(stat.confirmed, f.frameNo);
-      seen.set(f.frameNo, f);
-      if (f.frameNo <= lastShown) continue; // already past it (e.g. history replay)
-      queue.push(f);
-      queue.sort((a, b) => a.frameNo - b.frameNo);
-      if (current.watchOnly && queue.length > 10 * DEMO_FPS) queue = queue.slice(-6 * DEMO_FPS);
-      stat.lastNow = f.now;
-      stat.latency = Date.now() / 1000 - f.now;
-    }
-    if (seen.size > 5000) { // forget old frames
-      const keys = [...seen.keys()].sort((a, b) => a - b).slice(0, seen.size - 3000);
-      for (const k of keys) seen.delete(k);
-    }
-  }
-
-  // ---- rendering ------------------------------------------------------------------------------
-  function drawFrame(f) {
-    if (!off || off.width !== f.w || off.height !== f.h) {
-      off = document.createElement('canvas'); off.width = f.w; off.height = f.h;
-    }
-    const octx = off.getContext('2d');
-    const img = octx.createImageData(f.w, f.h);
-    const d = img.data;
+  function draw(f) {
+    const d = picture.data;
     for (let x = 0; x < f.w; x++) {
       const col = f.columns[x];
-      if (!col) continue;
       for (let y = 0; y < f.h; y++) {
-        const bit = (col[y >> 3] >> (7 - (y & 7))) & 1; // MSB first = top row
+        const bit = (col[y >> 3] >> (7 - (y & 7))) & 1;
         const i = (y * f.w + x) * 4;
-        const v = bit ? 235 : 0;
-        d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 255;
+        d[i] = bit ? 241 : 12;
+        d[i+1] = bit ? 231 : 11;
+        d[i+2] = bit ? 211 : 12;
+        d[i+3] = 255;
       }
     }
-    octx.putImageData(img, 0, 0);
-    ctx.imageSmoothingEnabled = false;
+    pixels.putImageData(picture, 0, 0);
     ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
-    stat.shown++;
-    if (f.flags & 1) stat.partial++;
-    stat.gas = f.gas; stat.queued = f.queued;
-    canvas.classList.toggle('emulated', f.finality === 'pending');
-    $('stats').textContent =
-      `frame      ${f.frameNo}${f.finality === 'pending' ? '  EMULATED (toncenter, not yet in a block)' : ''}\n` +
-      `res        ${f.w}x${f.h}${f.flags & 1 ? '  PARTIAL (gas budget hit)' : ''}\n` +
-      `pos        ${(f.px / 65536).toFixed(1)}, ${(f.py / 65536).toFixed(1)}  z=${f.viewz}\n` +
-      `angle      ${(f.angle * 360 / 512).toFixed(1)} deg\n` +
-      `tx gas     ${f.gas}\n` +
-      `on-chain q ${f.queued} inputs${f.kills !== null ? `   kills ${f.kills}` : ''}\n` +
-      `block time ${new Date(f.now * 1000).toLocaleTimeString()}  (latency ${stat.latency.toFixed(1)} s)\n` +
-      `buffer     ${queue.length} frames, play ${stat.playFps.toFixed(1)} fps\n` +
-      `received   ${stat.received} (dup ${stat.dup}), shown ${stat.shown}, partial ${stat.partial}` +
-      (usePending() ? `\nconfirmed  up to frame ${stat.confirmed}, emulated frames corrected: ${stat.mispredict}` : '');
+    if (current.watchOnly) {
+      const hex = Array.from(Boc.fromBase64(f.hash), b => b.toString(16).padStart(2, '0')).join('');
+      $('flow').href = 'https://testnet.tonviewer.com/transaction/' + hex;
+    } else {
+      if (f.kills === 6 && $('score').textContent !== '6 / 6') notice('clear');
+      $('score').textContent = `${f.kills} / 6`;
+    }
+    lastShown = f.no;
   }
-
-  // playback loop: adaptive rate around the nominal fps
-  let nextAt = 0;
   function tick(ts) {
     requestAnimationFrame(tick);
-    if (paused) return;
-    const nominal = Math.max(1, Number($('fps').value) || 25);
-    let fps = nominal;
-    if (current.watchOnly) fps = DEMO_FPS;
-    else if (playing) fps = queue.length > 4 ? nominal * 3 : queue.length > 1 ? nominal * 1.5 : nominal;   // latency first
-    else if (queue.length > 40) fps = nominal * 3;
-    else if (queue.length > 20) fps = nominal * 1.6;
-    else if (queue.length > 12) fps = nominal * 1.2;
-    else if (queue.length < 3) fps = nominal * 0.7;
-    stat.playFps = fps;
-    if (ts < nextAt || !queue.length) return;
-    if (current.watchOnly && ts - nextAt > 1000 / fps) nextAt = ts;
-    nextAt = Math.max(nextAt + 1000 / fps, ts - 100);
-    const f = queue.shift();
-    lastShown = f.frameNo;
-    drawFrame(f);
+    if (page || paused || ts < nextAt || !queue.length) return;
+    const fps = current.watchOnly ? DEMO_FPS : (Ton.hasKey() ? 25 : 15) * (queue.length > 4 ? 3 : queue.length > 1 ? 1.5 : 1);
+    if (ts - nextAt > 1000 / fps) nextAt = ts;
+    nextAt += 1000 / fps;
+    draw(queue.shift());
   }
   requestAnimationFrame(tick);
 
-  // ---- transport: WebSocket streaming ---------------------------------------------------------
-  function connectWs() {
-    disconnect();
-    const addr = currentAddr(), key = apiKey();
-    if (!addr || !key) { setStatus('streaming needs an api key', 'err'); return; }
-    const url = `wss://${DEFAULTS.base}/api/streaming/v2/ws?api_key=${encodeURIComponent(key)}`;
-    setStatus('connecting…', 'warn');
-    ws = new WebSocket(url);
-    const sock = ws;
-    let pingTimer = null;
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ operation: 'subscribe', id: '1', addresses: [addr], types: ['transactions'], min_finality: usePending() ? 'pending' : 'confirmed' }));
-      pingTimer = setInterval(() => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ operation: 'ping' })); }, 10000);
-      setStatus(usePending() ? 'subscribed (ws, pending = emulated frames)' : 'subscribed (ws)', 'on');
-      $('connect').classList.add('on');
-      log('ws open, subscribed to ' + addr);
-      syncDemo();
-      loadHistory(addr, key, 60);
-    };
-    ws.onmessage = (ev) => {
-      let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
-      if (d.status) return;
-      if (d.type === 'transactions') {
-        const txs = [...(d.transactions || [])].sort((a, b) => Number(a.lt) - Number(b.lt));
-        for (const tx of txs) ingestTx(tx, d.finality);
-      } else if (d.type === 'trace_invalidated') {
-        log('trace invalidated ' + d.trace_external_hash_norm, 'warn');
-      }
-    };
-    ws.onclose = (e) => {
-      clearInterval(pingTimer);
-      if (ws !== sock) return;   // replaced or closed on purpose (disconnect / resubscribe)
-      ws = null;
-      syncDemo();
-      setStatus('ws closed ' + e.code, 'err'); $('connect').classList.remove('on'); log('ws closed ' + e.code + ' ' + e.reason, 'err');
-      setTimeout(() => { if (!ws && !pollTimer) connectWs(); }, 2000);
-    };
-    ws.onerror = () => { if (ws === sock) log('ws error', 'err'); };
+  // Visible viewers renew one shared on-chain budget. Cancelling also drops a VIEW
+  // waiting behind a keyless poll, without stopping anybody else's demo.
+  let watcher;
+  function syncDemo() {
+    clearInterval(viewTimer);
+    watcher?.abort();
+    if (!current.watchOnly || !pollTimer || paused || page || document.hidden) return;
+    watcher = new AbortController();
+    const {signal} = watcher;
+    let pending = false;
+    async function renew() {
+      if (pending || signal.aborted) return;
+      pending = true;
+      try { await Ton.view(demo, signal); }
+      catch (e) {
+        if (!signal.aborted && e.message !== 'exit 132') status('off');
+      } finally { pending = false; }
+    }
+    renew();
+    viewTimer = setInterval(renew, 3500);
   }
-
-  // ---- transport: REST polling fallback -------------------------------------------------------
-  async function fetchTxs(addr, key, qs) {
-    const headers = key ? { 'X-API-Key': key } : {};
-    return limited(async () => {
-      const r = await fetch(`https://${DEFAULTS.base}/api/v3/transactions?account=${encodeURIComponent(addr)}&${qs}`, { headers });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return (await r.json()).transactions || [];
-    }, 1);
-  }
-  async function loadHistory(addr, key, n) {
-    try {
-      const txs = await fetchTxs(addr, key, `limit=${n}&sort=desc`);
-      if (addr !== currentAddr()) return;
-      txs.sort((a, b) => Number(a.lt) - Number(b.lt));
-      for (const tx of txs) { ingestTx(tx); pollLt = Math.max(pollLt, Number(tx.lt)); }
-      // Buffer the latest demo frames while the first VIEW lands. Play prioritizes latency.
-      queue = queue.slice(current.watchOnly ? -4 * DEMO_FPS : -5);
-      log(`history: ${txs.length} txs, ${queue.length} frames queued`);
-    } catch (e) { log('history failed: ' + e.message, 'err'); }
+  function endSession() {
+    session.abort();
+    session = new AbortController();
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    syncDemo();
+    playTimers.forEach(clearInterval);
+    playTimers = [];
+    release();
+    sent = []; pending = [];
+    lastLt = lastShown = nextAt = 0;
+    queue = [];
+    connected = 'wait';
   }
   function startPoll() {
-    disconnect();
-    const addr = currentAddr(), key = apiKey();
-    if (!addr) { setStatus('no server', 'err'); return; }
-    setStatus(key ? 'polling' : 'polling (no api key)', 'on'); $('poll').classList.add('on');
-    let busy = true, backoff = 0;
-    const interval = key ? 700 : DEFAULTS.pollMs;
-    const timer = pollTimer = setInterval(async () => {
-      if (busy || addr !== currentAddr() || (current.watchOnly && !watchingDemo())) return;
-      if (backoff > 0) { backoff--; return; }
-      busy = true;
-      try {
-        const qs = current.watchOnly
-          ? `limit=120&sort=desc&start_lt=${pollLt + 1}`  // resume near the live end after a hidden tab
-          : `limit=${DEFAULTS.pollLimit}&sort=asc&start_lt=${pollLt + 1}`;
-        const txs = await fetchTxs(addr, key, qs);
-        if (timer !== pollTimer) return;
-        if (current.watchOnly) txs.reverse();
-        for (const tx of txs) { ingestTx(tx); pollLt = Math.max(pollLt, Number(tx.lt)); }
-      } catch (e) {
-        log('poll failed: ' + e.message, 'err');
-        backoff = /429/.test(e.message) ? 2 : 1;   // rate limited: skip a couple of ticks
-      } finally { busy = false; }
-    }, interval);
-    syncDemo();
-    loadHistory(addr, key, 60).finally(() => { busy = false; });
-  }
-  function disconnect() {
-    if (ws) { const w = ws; ws = null; try { w.close(); } catch (e) {} }
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    syncDemo();
-    $('connect').classList.remove('on'); $('poll').classList.remove('on');
-  }
-
-  // ---- play: keyboard -> inputs -> batches (one external per 0.5 s) -> the contract ----------------
-  // Externals need no signature. Batch ids are consecutive; the contract applies lastBatch+1 at once and keeps
-  // batches that arrive ahead of it in a 3-slot reorder buffer; when the buffer is full or the oldest waited
-  // 2 s, the batches before it are declared lost (skipped), so a batch the mempool never delivers costs half
-  // a second of inputs instead of a stall. Batches are confirmed from
-  // the transaction stream (the landed external names its batch id; a landed id confirms everything
-  // before it) with the `lastBatch` get method as a fallback. Everything sent keeps a minimum gap of
-  // PLAY.sendGapMs (the mempool caps externals per address). With input relays (config.js `relays`, see
-  // contracts/Relay.tolk) batches go to the relays in turn, so the gap can be much shorter.
-  const OP_TICK = 0x444f4f4d;
-  // Input rate: every input is one on-chain frame (~0.9M gas, ~10 per block), so 20 inputs/s nearly saturates
-  // the shard and the queue (latency) grows; 10/s with doubled steps moves just as fast at half the gas.
-  // Lost externals: the mempool sometimes never delivers a message (and rejects an identical resend as a
-  // duplicate), so a resend carries a fresh nonce after the inputs (the contract ignores trailing bits).
-  // tail: idle inputs after the last key so the flash/bob settle; tailFire: a shot may start a target's
-  // death animation (20 frames), which only advances on rendered frames, so keep frames coming
-  const PLAY = { rate: 10, sendGapMs: 500, relayGapMs: 300, keylessGapMs: 1600, ackMs: 2000, keylessAckMs: 20000, maxBatch: 29, inFlight: 6, resendMs: 1500, resendEveryMs: 1000, maxResends: 1, holdMs: 1500, maxPending: 40, fireEvery: 4, tail: 2, tailFire: 24 };
-  const stepMul = () => (PLAY.rate >= 20 ? 1 : 2);   // fwd/side units and turn per input
-  const KEYMAP = { ArrowUp: 'fwd', KeyW: 'fwd', ArrowDown: 'back', KeyS: 'back', ArrowLeft: 'left', ArrowRight: 'right',
-                   KeyA: 'sleft', KeyD: 'sright', Space: 'fire', ControlLeft: 'fire', ControlRight: 'fire', KeyF: 'fire' };
-  const keys = new Set();
-  let playing = false, timers = [], pending = [], sent = [], lastAck = 0, fireEdge = false, fireHold = 0, tail = 0;
-  let playAddr = '', lastSendAt = 0, sending = false, holdUntil = 0;
-  let relayIx = 0;
-  const sendGap = () => (!hasKey() ? PLAY.keylessGapMs : relays().length ? PLAY.relayGapMs : PLAY.sendGapMs);
-  const nextRelay = () => (relays().length ? relays()[relayIx++ % relays().length] : null);
-  const pstat = { sentInputs: 0, batches: 0, resent: 0, rejected: 0, dropped: 0, lost: 0 };
-
-  function onKey(e, down) {
-    const k = KEYMAP[e.code];
-    if (!k || !playing || e.metaKey || e.altKey) return;
-    e.preventDefault();
-    if (down && k === 'fire' && !keys.has('fire')) fireEdge = true;
-    if (down) keys.add(k); else keys.delete(k);
-  }
-  function sample() {
-    const m = stepMul();
-    const turn = ((keys.has('left') ? 6 : 0) - (keys.has('right') ? 6 : 0)) * m;   // angle grows counter-clockwise
-    const fwd = ((keys.has('fwd') ? 1 : 0) - (keys.has('back') ? 1 : 0)) * m;
-    const side = ((keys.has('sright') ? 1 : 0) - (keys.has('sleft') ? 1 : 0)) * m;
-    let fire = 0;
-    if (fireEdge) { fire = 1; fireEdge = false; fireHold = PLAY.fireEvery; }
-    else if (keys.has('fire') && --fireHold <= 0) { fire = 1; fireHold = PLAY.fireEvery; }
-    if (fire) tail = PLAY.tailFire;
-    else if (turn || fwd || side) tail = Math.max(tail, PLAY.tail);
-    if (turn || fwd || side || fire) { pending.push([turn, fwd, side, fire]); }
-    else if (tail > 0) { tail--; pending.push([turn, fwd, side, fire]); }   // a few idle frames after the last key: lets the flash/bob settle
-    if (pending.length > PLAY.maxPending) { pstat.dropped += pending.length - PLAY.maxPending; pending = pending.slice(-PLAY.maxPending); }   // stay responsive when the chain lags
-    maybeSend();
-    maybeResend();
-  }
-  function maybeSend() {
-    const now = performance.now();
-    if (sending || !pending.length || sent.length >= PLAY.inFlight || now < holdUntil || now - lastSendAt < sendGap()) return;
-    flush(playAddr);
-  }
-  async function api(path, body) {
-    const headers = { 'Content-Type': 'application/json' };
-    if (hasKey()) headers['X-API-Key'] = apiKey();
-    const r = await fetch(`https://${DEFAULTS.base}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
-    const text = await r.text();
-    if (!r.ok) {
-      const m = /exitcode=(\d+)/.exec(text);
-      const why = m ? ' exit ' + m[1] : ' ' + (text.split(/message\s*:|error"\s*:\s*"/).pop() || '').replace(/[\s"}]+/g, ' ').trim().slice(0, 80);
-      throw new Error('HTTP ' + r.status + why);
+    const {signal} = session;
+    const sv = current;
+    let failures = 0;
+    async function read() {
+      if (signal.aborted) return;
+      let delay = Ton.hasKey() ? (sv.watchOnly ? 650 : 320) : 1100;
+      if (!paused && !page && !document.hidden) {
+        try {
+          const history = !lastLt;
+          const txs = await Ton.transactions(sv, lastLt, signal);
+          if (signal.aborted) return;
+          for (const tx of txs) {
+            if (Number(tx.lt) <= lastLt) continue;
+            lastLt = Number(tx.lt);
+            if (!sv.watchOnly) landed(Ton.commandId(tx));
+            const f = Ton.frame(tx);
+            if (f && f.no > (queue.at(-1)?.no || lastShown)) queue.push(f);
+          }
+          if (history) queue = queue.slice(-4 * DEMO_FPS);
+          if (sv.watchOnly && queue.length > 10 * DEMO_FPS) queue = queue.slice(-6 * DEMO_FPS);
+          if (lastShown || queue.length) status('on');
+          failures = 0;
+        } catch {
+          if (signal.aborted) return;
+          status('off');
+          delay = Math.min(8000, 1000 * 2 ** (++failures));
+        }
+      }
+      pollTimer = setTimeout(read, delay);
     }
-    return JSON.parse(text);
+    pollTimer = setTimeout(read, 0);
+    syncDemo();
   }
-  async function getLastBatch(addr) {
-    const r = await limited(() => api('/api/v3/runGetMethod', { address: addr, method: 'lastBatch', stack: [] }), 1);
-    return parseInt(r.stack[0].value, 16);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && !current.watchOnly && !page) showPanel('pause-menu');
+    syncDemo();
+  });
+
+  // RSET resets the level but emits no frame. Wait for its confirmation and
+  // request one stationary tick so a fresh game is visible without pressing a key.
+  async function enter(sv, state, signal) {
+    const id = Math.max(state.batch, sv.submitted || 0) + 1;
+    let lt = state.lt;
+    for (const reset of [true, false]) {
+      const batch = reset ? id : id + 1;
+      let confirmed = false;
+      for (let attempt = 0; attempt < 6 && !confirmed; attempt++) {
+        signal.throwIfAborted();
+        if (attempt === 0 || attempt === 3) {
+          if (reset) await Ton.reset(sv, batch, signal);
+          else await Ton.inputs(sv, batch, [[0,0,0,0]], signal, attempt > 0);
+        }
+        if (Ton.hasKey()) await new Promise(resolve => setTimeout(resolve, 600));
+        const txs = await Ton.transactions(sv, lt, signal);
+        signal.throwIfAborted();
+        for (const tx of txs) {
+          lt = Number(tx.lt);
+          if (Ton.commandId(tx, reset ? Ton.RESET : undefined) !== batch) continue;
+          confirmed = true;
+          sv.own = sv.submitted = batch;
+          if (!reset) {
+            const f = Ton.frame(tx);
+            if (!f) throw new Error('network');
+            lastLt = lt;
+            lastAck = batch;
+            return f;
+          }
+          break;
+        }
+      }
+      if (!confirmed) throw new Error('network');
+    }
   }
-  function externalMessage(addr, body) {
-    return Boc.beginCell().storeUint(2, 2).storeUint(0, 2).storeAddress(addr).storeCoins(0).storeBit(0).storeBit(1).storeRef(body).endCell();
-  }
-  // The command external: straight to the contract, or to a relay with the contract's address in front
-  // (contracts/Relay.tolk forwards the rest as an internal message to that address).
-  function tickMessage(doomAddr, relayAddr, id, inputs, nonce) {
-    const body = Boc.beginCell();
-    if (relayAddr) body.storeAddress(doomAddr);
-    body.storeUint(OP_TICK, 32).storeUint(id, 32).storeUint(inputs.length, 8);
-    for (const [t, f, sd, fire] of inputs) body.storeInt(t, 8).storeInt(f, 8).storeInt(sd, 8).storeUint(fire, 8);
-    if (nonce) body.storeUint(nonce, 32);   // resend: a different message hash gets a fresh broadcast
-    return externalMessage(relayAddr || doomAddr, body.endCell());
-  }
-  async function flush(addr) {
-    sending = true;
-    const inputs = pending.splice(0, PLAY.maxBatch);
-    const id = lastAck + 1 + sent.length;   // consecutive ids after the last confirmed one
-    let rec = null;
+  async function startGame(restart = false) {
+    const requested = restart ? current : choice;
+    endSession();
+    const {signal} = session;
+    paused = false;
+    $('join-status').textContent = t('finding');
+    $('briefing').textContent = t(touch ? 'touchHelp' : 'keysHelp');
+    showPanel('joining');
     try {
-      rec = { id, inputs, boc: Boc.toBase64(Boc.serialize(tickMessage(addr, nextRelay(), id, inputs, 0))), at: performance.now(), sentAt: performance.now(), tries: 1 };
-      sent.push(rec); lastSendAt = rec.at;
-      await limited(() => api('/api/v3/message', { boc: rec.boc }), 3); pstat.batches++; pstat.sentInputs += inputs.length;
+      const candidates = requested ? [requested] : servers.filter(s => s.number);
+      const states = await Ton.states(candidates, signal);
+      signal.throwIfAborted();
+      const free = candidates.map((sv,i) => ({sv, state:states[i]})).filter(({sv,state}) => available(sv,state));
+      if (!free.length) throw new Error(!states.some(Boolean) ? 'network' : requested ? 'taken' : 'full');
+      const {sv,state} = free[Math.floor(Math.random()*free.length)];
+      $('join-status').textContent = `${t('entering')} ${number(sv)}…`;
+      const first = await enter(sv, state, signal);
+      signal.throwIfAborted();
+      current = sv;
+      connected = 'on';
+      updateUI();
+      showPanel('');
+      draw(first);
+      startPoll();
+      lastSend = -Infinity;
+      holdUntil = 0;
+      sending = false;
+      playTimers = [setInterval(sample, 100), setInterval(ack, Ton.hasKey() ? 3000 : 16000)];
     } catch (e) {
-      pstat.rejected++;
-      log(`batch ${id} rejected: ${e.message}`, 'err');
-      if (rec) sent = sent.filter(r => r !== rec);
-      pending.unshift(...inputs);
-      holdUntil = performance.now() + PLAY.holdMs;   // wait for a confirmation (ack clears it) before trying again
-    } finally { sending = false; }
-    showPlayStats();
-  }
-  // called for every transaction we see (ws / poll): the external's body names the batch that landed
-  function ackFromTx(tx) {
-    if (!playing) return;
-    const im = tx.in_msg;
-    if (!im || !im.message_content || !im.message_content.body) return;   // external, or a relay's internal message
-    let id;
-    try { const sl = Boc.parse(Boc.fromBase64(im.message_content.body)).beginParse(); if (sl.loadUint(32) !== OP_TICK) return; id = sl.loadUint(32); } catch (e) { return; }
-    landed(id);
-    // contiguous landed batches from the front are applied for sure; a landed batch further ahead may still wait
-    while (sent.length && sent[0].landed && sent[0].id === lastAck + 1) { lastAck = sent.shift().id; holdUntil = 0; }
-  }
-  function landed(id) {   // the external of batch `id` is in a block: it was applied, or it waits in the reorder buffer
-    for (const r of sent) if (r.id === id) r.landed = true;
-  }
-  function confirmUpTo(id) {   // the contract's lastBatch reached id: batches before it that never landed were skipped
-    if (id <= lastAck) return;
-    const gone = sent.filter(r => r.id <= id && !r.landed);
-    if (gone.length) { pstat.lost += gone.length; log(`batch${gone.length > 1 ? 'es' : ''} ${gone.map(r => r.id).join(',')} lost in the mempool, skipped by the contract`, 'warn'); }
-    lastAck = id; holdUntil = 0;
-    sent = sent.filter(r => r.id > lastAck);
-  }
-  async function ack(addr) {   // fallback: the get method (lags the stream by ~1 s)
-    let v;
-    try { v = await getLastBatch(addr); } catch (e) { return; }
-    confirmUpTo(v);
-    if (sent.length && sent[0].id !== lastAck + 1) {   // ids drifted (someone else is sending?): start over from the confirmed state
-      log(`batch ids out of sync (confirmed ${lastAck}, in flight ${sent.map(r => r.id).join(',')}), requeueing`, 'warn');
-      pending.unshift(...sent.flatMap(r => r.inputs)); sent = [];
+      if (signal.aborted) return;
+      $('problem').textContent = t(['full','taken'].includes(e.message) ? e.message : 'network');
+      showPanel('failure');
     }
-    maybeResend();
-    showPlayStats();
   }
-  function maybeResend() {
+  $('play').onclick = $('retry').onclick = () => startGame();
+  $('confirm-reset').onclick = () => startGame(true);
+
+  // Sample controls at 10 Hz. Batches are ordered by the contract and acknowledged
+  // by the confirmed transactions; resend a missing one once with a fresh nonce.
+  const bindings = {ArrowUp:'fwd',KeyW:'fwd',ArrowDown:'back',KeyS:'back',ArrowLeft:'left',ArrowRight:'right',
+    KeyA:'sleft',KeyD:'sright',Space:'fire',ControlLeft:'fire'};
+  const held = new Set(), taps = new Set(), pointers = new Map();
+  let pending = [], sent = [], lastAck = 0, lastSend = 0, holdUntil = 0, sending = false;
+  let fireEdge = false, cooldown = 0, tail = 0, stickId = null;
+  const active = () => !current.watchOnly && !page && !document.hidden;
+  function release() {
+    held.clear(); taps.clear(); pointers.clear();
+    fireEdge = false; cooldown = tail = 0;
+    stickId = null;
+    $('knob').style.transform = '';
+  }
+  function onKey(e, down) {
+    const key = bindings[e.code];
+    if (!key || !active() || e.metaKey || e.altKey || e.target.closest('button,a,input,select')) return;
+    e.preventDefault();
+    if (down && key === 'fire' && !held.has('fire')) fireEdge = true;
+    if (down) { held.add(key); taps.add(key); } else held.delete(key);
+  }
+  window.addEventListener('keydown', e => onKey(e, true));
+  window.addEventListener('keyup', e => onKey(e, false));
+  window.addEventListener('blur', release);
+  // Keep taps shorter than the 100 ms input interval for one movement sample.
+  const pressed = key => held.has(key) || taps.has(key);
+  function sample() {
+    if (!active()) return;
+    const turn = (pressed('left') - pressed('right')) * 12;
+    const fwd = (pressed('fwd') - pressed('back')) * 2;
+    const side = (pressed('sright') - pressed('sleft')) * 2;
+    taps.clear();
+    const fire = fireEdge || (held.has('fire') && --cooldown <= 0);
+    if (fire) { fireEdge = false; cooldown = 4; tail = 24; }
+    else if (turn || fwd || side) tail = Math.max(tail, 2);
+    if (fire || turn || fwd || side || tail > 0) {
+      pending.push([turn, fwd, side, fire ? 1 : 0]);
+      if (!fire && !(turn || fwd || side)) tail--;
+      if (pending.length > 40) pending.shift();
+    }
     const now = performance.now();
-    const r = sent.find(x => !x.landed);   // the oldest batch not seen in a block: the contract waits for it up to 2 s
-    if (!r || sending || now - lastSendAt < sendGap() || r.tries > PLAY.maxResends) return;
-    if (now - r.sentAt < PLAY.resendMs || now - r.at < PLAY.resendEveryMs) return;
-    r.at = now; lastSendAt = now; r.tries++; pstat.resent++;
-    const boc = Boc.toBase64(Boc.serialize(tickMessage(playAddr, nextRelay(), r.id, r.inputs, (Math.random() * 0xffffffff) >>> 0)));
-    limited(() => api('/api/v3/message', { boc }), 2).catch(e => { if (!/exit 132/.test(e.message)) log(`resend ${r.id}: ${e.message}`, 'warn'); });
+    const gap = !Ton.hasKey() ? 1600 : current.relays?.length ? 300 : 500;
+    if (sending || now < holdUntil || now - lastSend < gap) return;
+    const missing = sent.find(batch => !batch.landed);
+    if (missing && !missing.resent && now - missing.at > (Ton.hasKey() ? 1800 : 6000)) {
+      missing.resent = true;
+      sendBatch(missing);
+    } else if (pending.length && sent.length < 6) {
+      const batch = {id:lastAck + sent.length + 1, inputs:pending.splice(0,29), at:now};
+      sent.push(batch);
+      sendBatch(batch);
+    }
   }
-  function showPlayStats() {
-    $('playstats').textContent = playing
-      ? `keys ${[...keys].join(' ') || '-'}   pending ${pending.length}   unconfirmed ${sent.length} (confirmed batch ${lastAck})   sent ${pstat.sentInputs} inputs in ${pstat.batches} batches, resent ${pstat.resent}, lost ${pstat.lost}, rejected ${pstat.rejected}, dropped ${pstat.dropped}`
-      : '';
+  async function sendBatch(batch) {
+    const {signal} = session;
+    sending = true;
+    lastSend = performance.now();
+    try {
+      await Ton.inputs(current, batch.id, batch.inputs, signal, batch.resent);
+      if (!signal.aborted) current.submitted = Math.max(current.submitted, batch.id);
+    } catch {
+      if (signal.aborted) return;
+      if (!batch.resent && sent.includes(batch)) {
+        sent = sent.filter(other => other !== batch);
+        pending.unshift(...batch.inputs);
+      }
+      holdUntil = performance.now() + 1500;
+      status('off');
+    } finally { if (!signal.aborted) sending = false; }
   }
-  async function startPlay() {
-    const addr = currentAddr();
-    if (current.watchOnly) { log('this server is watch only (the on-chain AI plays)', 'warn'); return; }
-    if (!isFree(current)) log('someone moved here less than 2 minutes ago; you are sharing the player', 'warn');
-    try { lastAck = await getLastBatch(addr); } catch (e) { log('cannot read lastBatch: ' + e.message, 'err'); return; }
-    sent = []; pending = []; keys.clear(); tail = 0; playAddr = addr; lastSendAt = 0; holdUntil = 0; sending = false;
-    playing = true; $('play').classList.add('on'); $('hint').hidden = false; $('about').hidden = true; $('about-play').hidden = false;
-    PLAY.rate = Number($('rate').value) || 10;
-    timers = [setInterval(sample, 1000 / PLAY.rate), setInterval(() => ack(addr), hasKey() ? PLAY.ackMs : PLAY.keylessAckMs)];
-    log(`play: confirmed batch ${lastAck}; ${PLAY.rate} inputs/s${relays().length ? `, ${relays().length} input relays` : ''}${hasKey() ? '' : ', no api key: inputs go out every ~1.6 s'}; arrows/WASD move, space fires`);
-    showPlayStats();
+  function landed(id) {
+    const batch = sent.find(b => b.id === id);
+    if (!batch) return;
+    batch.landed = true;
+    while (sent[0]?.landed && sent[0].id === lastAck + 1) lastAck = sent.shift().id;
+    current.own = lastAck;
+    holdUntil = 0;
   }
-  function stopPlay() {
-    playing = false; timers.forEach(clearInterval); timers = []; keys.clear();
-    $('play').classList.remove('on'); $('hint').hidden = true; $('about').hidden = false; $('about-play').hidden = true; showPlayStats();
+  async function ack() {
+    if (!active() || !sent.length) return;
+    const {signal} = session;
+    try {
+      const id = await Ton.lastBatch(current, signal);
+      if (signal.aborted || id <= lastAck) return;
+      lastAck = id;
+      sent = sent.filter(b => b.id > id);
+      current.own = id;
+      holdUntil = 0;
+    } catch { /* The next poll can still confirm the batch. */ }
   }
-  window.addEventListener('keydown', (e) => onKey(e, true));
-  window.addEventListener('keyup', (e) => onKey(e, false));
-  window.addEventListener('blur', () => keys.clear());
 
-  // ---- touch controls (phones / tablets): screen left/right = turn, the pistol = fire, a stick = walk ----
-  const isMobile = window.matchMedia('(pointer: coarse)').matches && Math.min(window.innerWidth, window.innerHeight) < 900;
-  if (isMobile) {
-    document.body.classList.add('mobile');
-    const ensurePlaying = () => { if (!playing && !current.watchOnly) startPlay(); };
-    // the screen: pointers tracked by id so that turning and firing can overlap
-    const screenPointers = new Map();
-    const GUN = { x0: 0.33, x1: 0.64, y0: 0.55 };   // the pistol's area in screen fractions (columns 28..49 of 80, rows 69+ of 120)
-    const zoneOf = (e) => {
+  // Touch: stick to move, left/right half of the picture to turn, pistol or button to fire.
+  const stick = $('stick');
+  function stickMove(e) {
+    if (e.pointerId !== stickId) return;
+    const r = stick.getBoundingClientRect();
+    let dx = 2 * (e.clientX - r.left) / r.width - 1, dy = 2 * (e.clientY - r.top) / r.height - 1;
+    const len = Math.max(1, Math.hypot(dx, dy));
+    dx /= len; dy /= len;
+    $('knob').style.transform = `translate(${dx * 100}%,${dy * 100}%)`;
+    for (const k of ['fwd','back','sleft','sright']) held.delete(k);
+    if (dy < -.35) held.add('fwd'); else if (dy > .35) held.add('back');
+    if (dx < -.45) held.add('sleft'); else if (dx > .45) held.add('sright');
+  }
+  stick.onpointerdown = e => {
+    if (!active()) return;
+    stickId = e.pointerId;
+    stick.setPointerCapture(stickId);
+    stickMove(e);
+  };
+  stick.onpointermove = stickMove;
+  stick.onlostpointercapture = e => {
+    if (stickId !== e.pointerId) return;
+    stickId = null; $('knob').style.transform = '';
+    for (const k of ['fwd','back','sleft','sright']) held.delete(k);
+  };
+  for (const target of [canvas, $('fire'), $('left'), $('right')]) {
+    target.onpointerdown = e => {
+      if (!active()) return;
+      e.preventDefault();
       const r = canvas.getBoundingClientRect();
-      const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
-      if (x >= GUN.x0 && x <= GUN.x1 && y >= GUN.y0) return 'fire';
-      return x < 0.5 ? 'left' : 'right';
+      const x = (e.clientX-r.left)/r.width, y = (e.clientY-r.top)/r.height;
+      const key = target !== canvas ? target.id :
+        e.pointerType === 'mouse' || (x>.33 && x<.64 && y>.55) ? 'fire' : x < .5 ? 'left' : 'right';
+      target.setPointerCapture(e.pointerId);
+      pointers.set(e.pointerId, key);
+      held.add(key);
+      taps.add(key);
+      if (key === 'fire') fireEdge = true;
     };
-    canvas.addEventListener('pointerdown', (e) => {
-      e.preventDefault(); ensurePlaying();
-      const z = zoneOf(e);
-      screenPointers.set(e.pointerId, z);
-      if (z === 'fire') { fireEdge = true; keys.add('fire'); } else keys.add(z);
-      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
-    });
-    const screenUp = (e) => {
-      const z = screenPointers.get(e.pointerId);
-      if (!z) return;
-      screenPointers.delete(e.pointerId);
-      if (![...screenPointers.values()].includes(z)) keys.delete(z);
+    target.onlostpointercapture = e => {
+      const key = pointers.get(e.pointerId);
+      pointers.delete(e.pointerId);
+      if (![...pointers.values()].includes(key)) held.delete(key);
     };
-    canvas.addEventListener('pointerup', screenUp);
-    canvas.addEventListener('pointercancel', screenUp);
-    // the stick: forward / back / strafe by direction, dead zone in the middle
-    const stick = $('stick'), knob = $('knob');
-    let stickId = null;
-    const setStick = (dx, dy) => {   // dx, dy in -1..1
-      const R = 50;
-      knob.style.left = (50 + dx * R) + 'px'; knob.style.top = (50 + dy * R) + 'px';
-      for (const k of ['fwd', 'back', 'sleft', 'sright']) keys.delete(k);
-      if (dy < -0.35) keys.add('fwd'); else if (dy > 0.35) keys.add('back');
-      if (dx < -0.45) keys.add('sleft'); else if (dx > 0.45) keys.add('sright');
-    };
-    const stickMove = (e) => {
-      const r = stick.getBoundingClientRect();
-      let dx = (e.clientX - r.left - r.width / 2) / (r.width / 2), dy = (e.clientY - r.top - r.height / 2) / (r.height / 2);
-      const len = Math.hypot(dx, dy);
-      if (len > 1) { dx /= len; dy /= len; }
-      setStick(dx, dy);
-    };
-    stick.addEventListener('pointerdown', (e) => { e.preventDefault(); ensurePlaying(); stickId = e.pointerId; try { stick.setPointerCapture(e.pointerId); } catch (err) {} stickMove(e); });
-    stick.addEventListener('pointermove', (e) => { if (e.pointerId === stickId) stickMove(e); });
-    const stickUp = (e) => { if (e.pointerId !== stickId) return; stickId = null; setStick(0, 0); };
-    stick.addEventListener('pointerup', stickUp);
-    stick.addEventListener('pointercancel', stickUp);
   }
-  // RSET: teleport to the level start and revive the targets; goes through a relay like the inputs
-  async function sendReset() {
-    const addr = currentAddr();
-    if (current.watchOnly) { log('this server is watch only', 'warn'); return; }
-    let id;
-    if (playing) { pending = []; sent = []; id = lastAck + 1; }
-    else { try { id = (await getLastBatch(addr)) + 1; } catch (e) { log('cannot read lastBatch: ' + e.message, 'err'); return; } }
-    const relay = nextRelay();
-    const body = Boc.beginCell();
-    if (relay) body.storeAddress(addr);
-    body.storeUint(0x52534554, 32).storeUint(id, 32).storeInt(1056 << 16, 32).storeInt(-3616 << 16, 32).storeUint(128, 16);
-    const msg = externalMessage(relay || addr, body.endCell());
-    try { await limited(() => api('/api/v3/message', { boc: Boc.toBase64(Boc.serialize(msg)) }), 3); log(`reset sent (batch ${id}): back to the start, targets revived`); if (playing) { lastAck = id; holdUntil = 0; } }
-    catch (e) { log('reset rejected: ' + e.message, 'err'); }
-  }
-  $('reset').onclick = sendReset;
-  $('play').onclick = () => (playing ? stopPlay() : startPlay());
-  $('rate').onchange = () => { if (playing) { stopPlay(); startPlay(); } };
 
-  $('connect').onclick = () => (ws ? disconnect() : connectWs());
-  $('poll').onclick = () => (pollTimer ? disconnect() : startPoll());
-  $('pause').onclick = () => { paused = !paused; $('pause').classList.toggle('on', paused); syncDemo(); };
-
-  // start on the AI demo (or ?addr=), connect, then fill in the server statuses
-  renderServers();
-  applyMode();
-  probeAll();
+  updateUI();
+  startPoll();
 })();

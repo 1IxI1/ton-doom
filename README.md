@@ -6,15 +6,16 @@
 
 *Live playback from testnet: every frame is rendered by the smart contract in the TVM and read back
 from the chain by the viewer (right); on the left, the frame transactions arriving in the explorer
-([mp4](docs/demo.mp4)). **Play it: https://1ixi1.github.io/ton-doom/** — pick a free server, press play,
-arrows / WASD walk, space fires; six imps to kill, reset revives them. Without an API key everything goes
-through toncenter at ~1 request/s (inputs reach the screen in ~3 s); paste a free toncenter testnet key
-(@tonapibot) for streaming and ~0.8 s. Or watch the 15 fps AI demo: opening the page wakes it up.*
+([mp4](docs/demo.mp4)). **[Play DOOM on TON](https://1ixi1.github.io/ton-doom/)** — choose **New game**.
+The game picks a free server and starts you at the hangar entrance. Move with WASD, turn with the left/right
+arrows and fire with Space. Press Esc for the menu, including **Restart level**, or F for fullscreen.
+On a phone use the stick, hold either side of the picture to turn, and tap Fire. Open the page to watch
+the 15 fps AI demo.*
 
 Doom E1M1 rendered **inside the TVM** on TON testnet. The smart contract keeps the player state and the
 level's BSP tree, receives player inputs as external messages, renders 1-bit frames on-chain and emits
-each frame as an external-out message. A browser viewer subscribes to the contract on toncenter's
-streaming API and plays the frames back.
+each frame as an external-out message. The browser polls TON Center for confirmed transactions.
+Click the diagram under the menu to inspect the displayed frame in its transaction.
 
 The TVM renders every frame. In the demo the AI also decides where to move and when to shoot.
 Viewers only signal that someone is watching.
@@ -78,25 +79,23 @@ The demo and four play servers are listed in `assets/servers.json`.
 * `tools/render.py` — the reference renderer in Python, bit-exact with the contract (the tests compare
   frame hashes). `tools/golden.py` builds golden frames, `tools/level_encode.py` packs E1M1 into cells,
   `tools/wad.py` parses the WAD, `tools/boc.py` is a dependency-free BOC/cell library.
-* `viewer/index.html` — the viewer (WebSocket streaming, `min_finality: confirmed`, adaptive playback).
-  **Play mode** for anyone: four public servers (`viewer/servers.js`, generated from `assets/servers.json`),
-  each a Doom contract with 50 input relays sharing its top address bits (one server per prefix 00/01/10/11,
-  so a shard split keeps each server with its relays); a server counts as free when nobody moved there for
-  2 minutes (no locks, testnet toy). Arrows / WASD walk and turn, space fires; key samples (10/s, double
-  steps) are packed into small batches (`viewer/boc.js` builds the BOC in the browser) sent to the relays,
-  confirmed from the transaction stream and resent once with a nonce if a batch does not land. Without an
-  API key all requests share one ~1/s queue (inputs first); with a key batches go every 0.3 s and frames
-  stream over WebSocket: 0.8 s from key press to the frame on screen. On phones the screen fills the width:
-  its left / right halves turn, tapping the pistol fires, a round stick below walks and strafes. The "pending frames" option subscribes with
-  `min_finality: pending`: toncenter emulates the transactions on receipt and the frames arrive in ~0.35 s,
-  marked EMULATED (orange border) until the block confirms them; the confirmed frame is compared with the
-  emulated one and corrections are counted.
+* `viewer/index.html` — English and Russian menus. **Server → Auto** chooses among four public play
+  contracts, listed in `viewer/servers.js` (generated from `assets/servers.json`). Availability is checked
+  again on entry. Two minutes without movement counts as free; there is no exclusive lock. Starting a
+  game sends `RSET`, waits for confirmation, then requests one stationary frame.
+* `viewer/ton.js` handles confirmed REST polling, server state and the shared request queue. The menu
+  initially shows [demo frame 11](https://testnet.tonviewer.com/transaction/270f90f7f6358aaf452a03fd57b4919eac03136e4a888d2d528eccb78efca2e7)
+  until the first frames arrive. `viewer/viewer.js` samples input at 10 Hz with double steps. Batches go
+  to the relays, with one retry for missing confirmations. Keyless play shares ~1 request/s between
+  inputs and frame reads. An optional TON Center testnet key under **Options** speeds up both. A key
+  entered in the menu lives only in memory until reload.
 * `tools/doom.py` — CLI: send inputs, run the autopilot demo feeder, dump frames as PNG.
 
 ## Running
 
 ```bash
 acton build && acton test                  # emulator: golden-frame tests, gas numbers
+node --test tests/viewer.test.cjs          # browser transport and frame decoding, offline
 acton script scripts/deploy.tolk --net testnet     # deploy (wallet main-w9), prints DOOM_ADDRESS
 DOOM_DEMO=1 acton script scripts/deploy.tolk --net testnet   # dedicated watch-only server
 # After changing demo.addr in assets/servers.json, regenerate the public server list:
@@ -115,6 +114,6 @@ then `python3 tools/level_encode.py assets/e1m1.json assets/e1m1-level.boc` pack
 ## Numbers (testnet, 80x120 shown at 4:3)
 
 * ~700k gas per frame on average, max ~980k (guarded); ~0.05 TON per frame. Vertical resolution is free (cost is per column).
-* Frames reach the viewer ~0.6 s after the block time (`confirmed` finality).
+* Frame latency depends on block time, indexing and the polling interval.
 * External messages to one address are rate-limited by the mempool (~30 per 10 s), hence batches of
   20–40 inputs per external and the self-message chain for rendering.
