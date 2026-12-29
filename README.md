@@ -15,13 +15,12 @@ the 15 fps AI demo.*
 Doom E1M1 rendered **inside the TVM** on TON testnet. The smart contract keeps the player state and the
 level's BSP tree, receives player inputs as external messages, renders 1-bit frames on-chain and emits
 each frame as an external-out message. The browser polls TON Center for confirmed transactions.
-Click the diagram under the menu to inspect the displayed frame in its transaction.
+Click the diagram under the menu to inspect the current frame on Tonscan.
 
 The TVM renders every frame. In the demo the AI also decides where to move and when to shoot.
 Viewers only signal that someone is watching.
 
-Live AI demo (testnet): [`kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6`](https://testnet.tonviewer.com/kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6)
-(also on [actonscan](https://actonscan.com/address/kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6?network=testnet)).
+Live AI demo on Tonscan (testnet): [`kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6`](https://testnet.tonscan.org/address/kQBeNVI4qNTVo65k3PHlhkqh7K3MvK74927XWzOXpSDJekU6).
 The demo and four play servers are listed in `assets/servers.json`.
 
 ## How it works
@@ -84,11 +83,15 @@ The demo and four play servers are listed in `assets/servers.json`.
   again on entry. Two minutes without movement counts as free; there is no exclusive lock. Starting a
   game sends `RSET`, waits for confirmation, then requests one stationary frame.
 * `viewer/ton.js` handles confirmed REST polling, server state and the shared request queue. The menu
-  initially shows [demo frame 11](https://testnet.tonviewer.com/transaction/270f90f7f6358aaf452a03fd57b4919eac03136e4a888d2d528eccb78efca2e7)
-  until the first frames arrive. `viewer/viewer.js` samples input at 10 Hz with double steps. Batches go
-  to the relays, with one retry for missing confirmations. Keyless play shares ~1 request/s between
-  inputs and frame reads. An optional TON Center testnet key under **Options** speeds up both. A key
-  entered in the menu lives only in memory until reload.
+  initially shows [demo frame 11](https://testnet.tonscan.org/tx/270f90f7f6358aaf452a03fd57b4919eac03136e4a888d2d528eccb78efca2e7)
+  until the first frames arrive. `viewer/viewer.js` samples input at 10 Hz with double steps. Batches
+  of up to 20 inputs use a relay. Longer batches (up to 29) go straight to the game contract so the
+  message still fits one cell, including a retry nonce. Without a key, [TON Center limits requests
+  to one per second](https://docs.ton.org/api/rate-limit). The client alternates input batches with frame
+  reads, and stops polling once all commands and frames are accounted for. It reads recent play frames
+  from the [v2 liteserver API](https://docs.ton.org/api/v2/transactions/get-transactions) and falls back
+  to the v3 indexer for long gaps. The demo and keyed play use v3. An optional TON Center testnet key
+  under **Options** speeds up play. A key entered in the menu lives only in memory until reload.
 * `tools/doom.py` — CLI: send inputs, run the autopilot demo feeder, dump frames as PNG.
 
 ## Running
@@ -96,12 +99,12 @@ The demo and four play servers are listed in `assets/servers.json`.
 ```bash
 acton build && acton test                  # emulator: golden-frame tests, gas numbers
 node --test tests/viewer.test.cjs          # browser transport and frame decoding, offline
-acton script scripts/deploy.tolk --net testnet     # deploy (wallet main-w9), prints DOOM_ADDRESS
-DOOM_DEMO=1 acton script scripts/deploy.tolk --net testnet   # dedicated watch-only server
+acton run deploy-testnet                   # deploy (wallet main-w9), prints DOOM_ADDRESS and a Tonscan link
+DOOM_DEMO=1 acton run deploy-testnet       # dedicated watch-only server
 # After changing demo.addr in assets/servers.json, regenerate the public server list:
 python3 tools/servers_config.py
-acton script scripts/topup.tolk --net testnet <addr> 50000      # top up; scripts/withdraw.tolk takes it back
-DOOM_ADDRESS=<addr> RELAY_COUNT=50 RELAY_GRAMS=100 acton script scripts/deploy-relays.tolk --net testnet   # play mode relays
+acton script scripts/topup.tolk --net testnet --explorer tonscan <addr> 50000  # scripts/withdraw.tolk takes it back
+DOOM_ADDRESS=<addr> RELAY_COUNT=50 RELAY_GRAMS=100 acton script scripts/deploy-relays.tolk --net testnet --explorer tonscan
 python3 tools/doom.py start                        # uncapped AI on a play server only (stop: doom.py stop)
 python3 tools/doom.py demo --rate 25 --batch 29   # feed the scripted E1M1 walk (address from .env)
 python3 tools/viewer_config.py && open viewer/index.html   # viewer config (address, key) from .env

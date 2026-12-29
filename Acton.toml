@@ -24,7 +24,7 @@ output-fift = "build/fift"
 width = 110
 
 [scripts]
-deploy-testnet = "acton script scripts/deploy.tolk --net testnet"
+deploy-testnet = "acton script scripts/deploy.tolk --net testnet --explorer tonscan"
 
 [import-mappings]
 acton = ".acton"

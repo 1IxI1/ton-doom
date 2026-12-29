@@ -4,6 +4,7 @@
   const panel = $('panel'), canvas = $('screen'), ctx = canvas.getContext('2d');
   const touch = matchMedia('(pointer:coarse)').matches;
   const DEMO_FPS = 15, FREE_AFTER = 120;
+  const READ_AFTER_SEND_MS = 1200; // allow one block and time for it to reach the liteserver
   const demo = { ...window.DOOM_SERVERS.demo, watchOnly: true };
   const servers = window.DOOM_SERVERS.servers.map((s, i) => ({...s, number: i + 1, nextRelay: 0}));
   const custom = new URLSearchParams(location.search).get('addr');
@@ -16,7 +17,7 @@
   const copy = {
     en: {
       play: 'New game', server: 'Server', auto: 'Auto', controls: 'Controls', settings: 'Options',
-      contract: 'Contract', block: 'Frame in TON block', screen: 'Screen', frameLink: 'Each frame is stored in a transaction in a TON block. View this frame ↗',
+      contract: 'Contract', block: 'Frame in TON block', screen: 'Screen', frameLink: 'Each frame is stored in a transaction in a TON block. View on Tonscan ↗',
       demo: 'AI demo', hangar: 'Hangar', pause: 'Pause', paused: 'Paused', resume: 'Resume',
       menu: 'Menu', expand: 'Fullscreen', shrink: 'Exit fullscreen', back: 'Back',
       servers: 'Servers', free: 'Free', busy: 'In use', offline: 'Offline', check: 'Checking…', refresh: 'Refresh',
@@ -36,7 +37,7 @@
     },
     ru: {
       play: 'Новая игра', server: 'Сервер', auto: 'Авто', controls: 'Управление', settings: 'Настройки',
-      contract: 'Контракт', block: 'Кадр в блоке TON', screen: 'Экран', frameLink: 'Кадр хранится в транзакции внутри блока TON. Открыть кадр ↗',
+      contract: 'Контракт', block: 'Кадр в блоке TON', screen: 'Экран', frameLink: 'Кадр хранится в транзакции внутри блока TON. Открыть в Tonscan ↗',
       demo: 'Демо ИИ', hangar: 'Ангар', pause: 'Пауза', paused: 'Пауза', resume: 'Продолжить',
       menu: 'Меню', expand: 'На весь экран', shrink: 'Свернуть', back: 'Назад',
       servers: 'Серверы', free: 'Свободен', busy: 'Занят', offline: 'Недоступен', check: 'Проверка…', refresh: 'Обновить',
@@ -281,7 +282,7 @@
     ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
     if (current.watchOnly) {
       const hex = Array.from(Boc.fromBase64(f.hash), b => b.toString(16).padStart(2, '0')).join('');
-      $('flow').href = 'https://testnet.tonviewer.com/transaction/' + hex;
+      $('flow').href = 'https://testnet.tonscan.org/tx/' + hex;
     } else {
       if (f.kills === 6 && $('score').textContent !== '6 / 6') notice('clear');
       $('score').textContent = `${f.kills} / 6`;
@@ -329,32 +330,42 @@
     playTimers = [];
     release();
     sent = []; pending = [];
+    readDue = false;
+    queuedFrames = 0;
     lastLt = lastShown = nextAt = 0;
     queue = [];
     connected = 'wait';
+  }
+  async function readFrames(sv, signal) {
+    const history = !lastLt;
+    const txs = await Ton.transactions(sv, lastLt, signal);
+    if (signal.aborted) return;
+    for (const tx of txs) {
+      if (Number(tx.lt) <= lastLt) continue;
+      lastLt = Number(tx.lt);
+      if (!sv.watchOnly) landed(Ton.commandId(tx));
+      const f = Ton.frame(tx);
+      if (f && f.no > (queue.at(-1)?.no || lastShown)) {
+        queue.push(f);
+        if (!sv.watchOnly) queuedFrames = f.queued;
+      }
+    }
+    if (history) queue = queue.slice(-4 * DEMO_FPS);
+    if (sv.watchOnly && queue.length > 10 * DEMO_FPS) queue = queue.slice(-6 * DEMO_FPS);
+    if (lastShown || queue.length) status('on');
   }
   function startPoll() {
     const {signal} = session;
     const sv = current;
     let failures = 0;
     async function read() {
-      if (signal.aborted) return;
+      // The input loop schedules its own reads when every request costs a slot.
+      if (signal.aborted || (!sv.watchOnly && !Ton.hasKey())) return;
       let delay = Ton.hasKey() ? (sv.watchOnly ? 650 : 320) : 1100;
       if (!paused && !page && !document.hidden) {
         try {
-          const history = !lastLt;
-          const txs = await Ton.transactions(sv, lastLt, signal);
+          await readFrames(sv, signal);
           if (signal.aborted) return;
-          for (const tx of txs) {
-            if (Number(tx.lt) <= lastLt) continue;
-            lastLt = Number(tx.lt);
-            if (!sv.watchOnly) landed(Ton.commandId(tx));
-            const f = Ton.frame(tx);
-            if (f && f.no > (queue.at(-1)?.no || lastShown)) queue.push(f);
-          }
-          if (history) queue = queue.slice(-4 * DEMO_FPS);
-          if (sv.watchOnly && queue.length > 10 * DEMO_FPS) queue = queue.slice(-6 * DEMO_FPS);
-          if (lastShown || queue.length) status('on');
           failures = 0;
         } catch {
           if (signal.aborted) return;
@@ -450,6 +461,7 @@
     KeyA:'sleft',KeyD:'sright',Space:'fire',ControlLeft:'fire'};
   const held = new Set(), taps = new Set(), pointers = new Map();
   let pending = [], sent = [], lastAck = 0, lastSend = 0, holdUntil = 0, sending = false;
+  let readDue = false, queuedFrames = 0;
   let fireEdge = false, cooldown = 0, tail = 0, stickId = null;
   const active = () => !current.watchOnly && !page && !document.hidden;
   function release() {
@@ -476,26 +488,57 @@
     const fwd = (pressed('fwd') - pressed('back')) * 2;
     const side = (pressed('sright') - pressed('sleft')) * 2;
     taps.clear();
+    const keyless = !Ton.hasKey();
     const fire = fireEdge || (held.has('fire') && --cooldown <= 0);
     if (fire) { fireEdge = false; cooldown = 4; tail = 24; }
-    else if (turn || fwd || side) tail = Math.max(tail, 2);
+    else if (fwd || side || (!keyless && turn)) tail = Math.max(tail, keyless ? 1 : 2);
     if (fire || turn || fwd || side || tail > 0) {
       pending.push([turn, fwd, side, fire ? 1 : 0]);
       if (!fire && !(turn || fwd || side)) tail--;
       if (pending.length > 40) pending.shift();
     }
     const now = performance.now();
-    const gap = !Ton.hasKey() ? 1600 : current.relays?.length ? 300 : 500;
-    if (sending || now < holdUntil || now - lastSend < gap) return;
+    if (sending || now < holdUntil) return;
     const missing = sent.find(batch => !batch.landed);
-    if (missing && !missing.resent && now - missing.at > (Ton.hasKey() ? 1800 : 6000)) {
+    const retry = missing && !missing.resent && now - missing.at > (keyless ? 6000 : 1800);
+    if (keyless) {
+      // One shared 1 req/s budget. Take samples right up to the actual send slot;
+      // the next slot always goes to the frame read, even while a key is held.
+      if (!Ton.ready()) return;
+      const canSend = retry || (pending.length && sent.length < 6);
+      if (readDue || (!canSend && (sent.length || queuedFrames))) {
+        if (now - lastSend >= READ_AFTER_SEND_MS) pollAfterInput();
+        return;
+      }
+    } else if (now - lastSend < (current.relays?.length ? 300 : 500)) return;
+    if (retry) {
       missing.resent = true;
       sendBatch(missing);
     } else if (pending.length && sent.length < 6) {
       const batch = {id:lastAck + sent.length + 1, inputs:pending.splice(0,29), at:now};
+      // Include the idle ticks that settle the gun or animate a kill in the same
+      // message. Otherwise a single tap would consume a second send/read cycle.
+      if (keyless && !pending.length) {
+        while (tail > 0 && batch.inputs.length < 29) {
+          batch.inputs.push([0,0,0,0]);
+          tail--;
+        }
+      }
       sent.push(batch);
       sendBatch(batch);
     }
+  }
+  async function pollAfterInput() {
+    const {signal} = session;
+    sending = true;
+    try {
+      await readFrames(current, signal);
+      if (!signal.aborted) readDue = false;
+    } catch {
+      if (signal.aborted) return;
+      status('off');
+      holdUntil = performance.now() + 1500;
+    } finally { if (!signal.aborted) sending = false; }
   }
   async function sendBatch(batch) {
     const {signal} = session;
@@ -503,7 +546,9 @@
     lastSend = performance.now();
     try {
       await Ton.inputs(current, batch.id, batch.inputs, signal, batch.resent);
-      if (!signal.aborted) current.submitted = Math.max(current.submitted, batch.id);
+      if (signal.aborted) return;
+      readDue = !Ton.hasKey();
+      current.submitted = Math.max(current.submitted, batch.id);
     } catch {
       if (signal.aborted) return;
       if (!batch.resent && sent.includes(batch)) {
@@ -524,6 +569,7 @@
   }
   async function ack() {
     if (!active() || !sent.length) return;
+    if (!Ton.hasKey() && (sending || readDue || performance.now() - sent[0].at < 12000)) return;
     const {signal} = session;
     try {
       const id = await Ton.lastBatch(current, signal);
